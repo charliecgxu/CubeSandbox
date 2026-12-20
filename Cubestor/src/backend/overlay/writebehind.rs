@@ -749,4 +749,34 @@ mod tests {
             WriteBehindConfig::with_limits(4, 4 << 20, 100, MAX_MAX_DIRTY_BYTES + PAGE).is_err()
         );
     }
+
+    #[test]
+    fn custom_max_age_timer_submits_at_configured_interval() {
+        let config = WriteBehindConfig::with_limits(1, 4 << 20, 20, 16 << 20).unwrap();
+        let queue = Arc::new(Queue::new(config));
+        let tracker = queue.register(1, "fast-age", &file(), 0);
+        let (tx, rx) = mpsc::channel();
+        let run = Arc::clone(&queue);
+        let handle = thread::spawn(move || {
+            run.run(|_, off, len| {
+                tx.send((off, len)).unwrap();
+                lock_unpoison(&run.state).stop = true;
+                Ok(())
+            })
+        });
+        let start = Instant::now();
+        tracker.record(0, PAGE, PAGE);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (PAGE, PAGE)
+        );
+        let elapsed = start.elapsed();
+        assert!(elapsed >= Duration::from_millis(20));
+        assert!(
+            elapsed < Duration::from_millis(90),
+            "expected custom 20ms max-age to fire before default 100ms, got {elapsed:?}"
+        );
+        drop(tracker);
+        handle.join().unwrap();
+    }
 }
