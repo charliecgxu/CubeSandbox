@@ -818,6 +818,7 @@ fn local_cow_remap_bootstraps_zero_private_band_legacy_clone() {
     let mut parent_model = vec![[0u8; BLOCK_SIZE]; total_pages];
     {
         let backend = LocalBackend::open(dir, false).unwrap();
+        backend.set_local_cow_remap(false);
         let sess = backend.open("legacy", false).unwrap();
         for p in 0..total_pages {
             let data = pattern_page(7, p as u64);

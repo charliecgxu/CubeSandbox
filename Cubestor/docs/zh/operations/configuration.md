@@ -83,7 +83,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `local-cache-writebehind-threads-max` | `4` | 整个守护进程的回写线程上限，范围 1–64。每个分片按需启动一个线程 |
 | `local-cache-writebehind-threshold` | `4M` | 每个 8 MiB 区域按写入涉及的 4 KiB 单元去重计数，部分写入也算一个完整单元。范围为 `4K`–`8M`，须为 `4K` 的倍数。区域首次写入后经过 100 ms 也可触发回写 |
 | `local-block-remap` | `true` | 新建稀疏本地 overlay 卷（`prepare`/`attach`）的默认策略：将本地物理块号及 `alloc_bitmap` 与共享层解耦（写 `CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`），使随机覆盖写和读缓存均顺序分配。**兼容性提示**：共享基线格式零变化（集群内开/关节点可混用同一共享存储），但旧版本 `cubestord`/`cubestorcli` 不认识本地 incompat 位 `0x1`，会直接拒绝打开、`sync` 或 `check --fix`；如需兼容旧版本或准备回滚，显式配置 `local-block-remap = false`（并在回滚前 `sync` 并清理本机已生成的 remap 本地文件） |
-| `local-cow-remap` | `false` | 面向 XFS（`reflink=1`）reflink 共享 2 MiB band 的异地 CoW 重映射：覆写共享块时顺序重定向至私有 band，后台按 2 MiB 粒度执行 `fdatasync` + `FALLOC_FL_PUNCH_HOLE` 回收空 band 与低存活率（`<= 80%`）band；私有空间耗尽时触发熔断回退原地覆写，不报 `ENOSPC`。零 v1 格式变更；在 overlay 后端对启用 `local-block-remap` 的可写卷生效 |
+| `local-cow-remap` | `true` | 面向 XFS（`reflink=1`）reflink 共享 2 MiB band 的异地 CoW 重映射：覆写共享块时顺序重定向至私有 band，后台按 2 MiB 粒度执行 `fdatasync` + `FALLOC_FL_PUNCH_HOLE` 回收空 band 与低存活率（`<= 80%`）band；私有空间耗尽时触发熔断回退原地覆写，不报 `ENOSPC`。零 v1 格式变更；在 overlay 后端对启用 `local-block-remap` 的可写卷生效 |
 | `shared-fallback-low` | 2048 | MiB。可用空间降到这里及以下时，新的设备写入改到共享基线 |
 | `shared-fallback-high` | 4096 | MiB。要涨回这里才恢复写 local。0 表示一超过 low 就恢复。low 显式为 0 且 high 省略或也为 0 时关闭。low 为 0 同时把 high 写成正数会被拒绝 |
 | `reclaim` | 2 | 0 关闭，1 只删失去 shared 的 local，2 再按水位删已 sync 的 local |
@@ -107,7 +107,7 @@ cubestorcli --config /etc/cubestor/cubestord.conf list volume
 | `local-cache-policy` | `writeback` | `writeback`、`writebehind` 或 `writearound`（语义与 overlay 后端一致） |
 | `local-cache-writebehind-threads-max` | `4` | 整个守护进程的回写线程上限，范围 1–64 |
 | `local-cache-writebehind-threshold` | `4M` | 区域回写阈值，语义与 overlay 一致，`4K`–`8M`，须为 `4K` 的倍数 |
-| `local-cow-remap` | `false` | 面向 reflink 共享 2 MiB band 的异地 CoW 重映射与后台 band GC（含高满盘率 `> 80%` 熔断回退，语义与 overlay 一致，零 v1 格式变更） |
+| `local-cow-remap` | `true` | 面向 reflink 共享 2 MiB band 的异地 CoW 重映射与后台 band GC（含高满盘率 `> 80%` 熔断回退，语义与 overlay 一致，零 v1 格式变更） |
 | `local-read-*` / `local-write-*` | 0 | 这个目录上全部卷合计 |
 
 `reclaim` 只删除 local 文件。插件或 gRPC 模式下，它通过对应的 shared store 检查卷是否存在并读取 header，不删除 shared 数据。store 如果没有声明 shared fallback，把 `shared-fallback-low` 设为 0，并且不要把 `shared-fallback-high` 写成正数。省略 high 会和 low 一起关掉。

@@ -100,7 +100,7 @@ follow = true
 # private blocks, with background 2 MiB band GC and a high-occupancy (>80%)
 # in-place circuit breaker. Zero v1 format change (requires local-block-remap
 # on overlay; supported directly on local backend).
-# local-cow-remap = false
+# local-cow-remap = true
 # shared-fallback-low = 0
 # shared-fallback-high = 0
 # Process-wide storage limits for this daemon. 0, the default, does not limit.

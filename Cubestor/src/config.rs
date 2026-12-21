@@ -946,7 +946,7 @@ fn assemble(
             };
             let local_cow_remap = match sections.backend.get("local-cow-remap") {
                 Some(v) => parse_bool(v)?,
-                None => false,
+                None => true,
             };
             let reclaim = parse_reclaim_settings(&sections.backend)?;
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
@@ -1014,7 +1014,7 @@ fn assemble(
             let (local_cache_policy, writebehind) = parse_local_cache(&sections.backend)?;
             let local_cow_remap = match sections.backend.get("local-cow-remap") {
                 Some(v) => parse_bool(v)?,
-                None => false,
+                None => true,
             };
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             BackendConfig::Local {
@@ -2353,13 +2353,13 @@ sync-bandwidth = 100M
             other => panic!("expected local backend, got {other:?}"),
         };
 
-        // Default is false on both overlay and local backends.
-        assert!(!overlay_flag(&[
+        // Default is true on both overlay and local backends.
+        assert!(overlay_flag(&[
             "cubestord".into(),
             "--local-dir=/tmp/local".into(),
             "--shared-dir=/tmp/shared".into(),
         ]));
-        assert!(!local_flag(&[
+        assert!(local_flag(&[
             "cubestord".into(),
             "--backend=local".into(),
             "--dir=/tmp/local".into(),
@@ -2385,14 +2385,14 @@ sync-bandwidth = 100M
             "--local-cow-remap=false".into(),
         ]));
 
-        // Config file `[backend] local-cow-remap = true`, overridden by CLI `=false`.
+        // Config file `[backend] local-cow-remap = false`, overridden by CLI `=true`.
         let path = std::env::temp_dir().join(format!(
             "cubestor-local-cow-remap-{}.conf",
             std::process::id()
         ));
         std::fs::write(
             &path,
-            "[backend]\ntype = overlay\nlocal-dir = /tmp/local\nshared-dir = /tmp/shared\nlocal-cow-remap = true\n",
+            "[backend]\ntype = overlay\nlocal-dir = /tmp/local\nshared-dir = /tmp/shared\nlocal-cow-remap = false\n",
         )
         .unwrap();
         let mut args = vec![
@@ -2400,9 +2400,9 @@ sync-bandwidth = 100M
             "--config".into(),
             path.display().to_string(),
         ];
-        assert!(overlay_flag(&args));
-        args.push("--local-cow-remap=false".into());
         assert!(!overlay_flag(&args));
+        args.push("--local-cow-remap=true".into());
+        assert!(overlay_flag(&args));
         let _ = std::fs::remove_file(path);
     }
 }
