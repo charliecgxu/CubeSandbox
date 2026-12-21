@@ -96,6 +96,11 @@ follow = true
 # refuse to open, sync, or check --fix local images carrying bit 0x1. Set
 # local-block-remap = false if you need to roll back to an older binary.
 # local-block-remap = true
+# Redirect overwrites of blocks inside reflink-shared 2 MiB bands to sequential
+# private blocks, with background 2 MiB band GC and a high-occupancy (>80%)
+# in-place circuit breaker. Zero v1 format change (requires local-block-remap
+# on overlay; supported directly on local backend).
+# local-cow-remap = false
 # shared-fallback-low = 0
 # shared-fallback-high = 0
 # Process-wide storage limits for this daemon. 0, the default, does not limit.

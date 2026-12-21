@@ -63,6 +63,7 @@ Zero disables a limit.
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64. One worker per shard starts on demand |
 | `local-cache-writebehind-threshold` | `4M` | Per 8 MiB region, count each distinct 4 KiB unit touched once, even for partial writes. Range: `4K`–`8M` in `4K` steps. A region also becomes eligible 100 ms after its first write |
 | `local-block-remap` | `true` | Default policy for newly prepared sparse local images: decouple local physical block numbers and `alloc_bitmap` from shared (`CUBESTOR_L_INCOMPAT_BLOCK_REMAP = 0x1`). **Compatibility**: shared format is unchanged (nodes with remap on/off can share the same baseline), but older `cubestord`/`cubestorcli` binaries that do not know bit `0x1` refuse to open, `sync`, or `check --fix` remap local images — set `local-block-remap = false` during mixed-version rollouts or before downgrading |
+| `local-cow-remap` | `false` | Out-of-place CoW remap for reflink-shared 2 MiB bands on XFS (`reflink=1`): redirects overwrites of shared blocks into sequential private bands and reclaims drained/low-occupancy (`<= 80%`) shared bands via `fdatasync` + 2 MiB `FALLOC_FL_PUNCH_HOLE`, falling back to in-place overwrites when private space is exhausted. Zero v1 format change; applies to writable overlay volumes with `local-block-remap` enabled |
 | `shared-fallback-low` | 2048 MiB | Start fallback writes at or below this free space |
 | `shared-fallback-high` | 4096 MiB | Resume local writes at this free space |
 | `reclaim` | 2 | Reclaim level 0, 1, or 2 |
@@ -84,6 +85,7 @@ Zero disables a limit.
 | `local-cache-policy` | `writeback` | `writeback`, `writebehind`, or `writearound` (same semantics as overlay) |
 | `local-cache-writebehind-threads-max` | `4` | Daemon-wide worker limit, 1–64 |
 | `local-cache-writebehind-threshold` | `4M` | Same per-region threshold as overlay, `4K`–`8M` in `4K` steps |
+| `local-cow-remap` | `false` | Out-of-place CoW remap for reflink-shared 2 MiB bands with background band GC and high-occupancy (`> 80%`) circuit breaker (same semantics as overlay, zero v1 format change) |
 | `local-*` limits | 0 | Process-wide limits for all images in `dir` |
 
 Shared storage, shared cache, fallback, and reclaim keys are invalid for the local backend. When `type` is omitted, `local-dir` plus shared storage selects overlay, while `dir` selects local.
