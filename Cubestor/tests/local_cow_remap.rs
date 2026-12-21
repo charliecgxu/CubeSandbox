@@ -1007,3 +1007,143 @@ fn local_cow_remap_xfs_200_rounds_steady_state() {
     run_case(false, "baseline");
     run_case(true, "cow_oop");
 }
+
+#[test]
+#[ignore]
+fn local_cow_remap_xfs_1gb_occupancy_matrix() {
+    use std::time::Instant;
+
+    let root = ScratchDir::new("bench1gb");
+    if !supports_reflink(root.path()) {
+        eprintln!(
+            "skipping 1 GiB occupancy matrix: {} does not support FICLONE",
+            root.path().display()
+        );
+        return;
+    }
+
+    let vol_bytes = 1024 * 1024 * 1024u64; // 1 GiB (512 x 2 MiB bands)
+    let total_pages = (vol_bytes as usize) / BLOCK_SIZE; // 262,144 pages
+    let writes_per_round = (256 * 1024 * 1024) / BLOCK_SIZE; // 256 MiB = 65,536 x 4 KiB
+    let rounds = 10u32;
+
+    // (label, occupancy_pct, hot_cold_80_20)
+    let scenarios: &[(&str, usize, bool)] = &[
+        ("50%-uniform", 50, false),
+        ("70%-uniform", 70, false),
+        ("70%-hot80/20", 70, true),
+        ("80%-uniform", 80, false),
+        ("80%-hot80/20", 80, true),
+        ("90%-uniform", 90, false),
+    ];
+
+    for &(label, occ_pct, hot_cold) in scenarios {
+        let init_pages = (total_pages * occ_pct) / 100;
+        let hot_pages = (init_pages / 5).max(1); // 20% hot working set
+        let cold_pages = init_pages.saturating_sub(hot_pages).max(1);
+
+        for (cow_remap, mode) in [(false, "baseline"), (true, "cow_oop")] {
+            let subdir = format!("{label}-{mode}").replace('/', "_");
+            let dir = root.path().join(&subdir);
+            fs::create_dir_all(&dir).unwrap();
+
+            local::create(&dir, "v0", vol_bytes, 0, BLOCK_SIZE as u32).unwrap();
+            {
+                let backend = LocalBackend::open(&dir, false).unwrap();
+                backend.set_local_cow_remap(cow_remap);
+                let sess = backend.open("v0", false).unwrap();
+                let chunk = vec![0xA5u8; 1024 * 1024];
+                let init_bytes = (init_pages * BLOCK_SIZE) as u64;
+                let mut off = 0u64;
+                while off < init_bytes {
+                    let len = (init_bytes - off).min(chunk.len() as u64) as usize;
+                    sess.pwrite(&chunk[..len], off, IoFlags::default()).unwrap();
+                    off += len as u64;
+                }
+                sess.flush().unwrap();
+            }
+
+            let mut rng = 0x517C_C1B7_2722_0A95u64 ^ (occ_pct as u64);
+            let page_buf = vec![0x5Au8; BLOCK_SIZE];
+            let mut total_clone_ms = 0.0f64;
+            let mut total_write_ms = 0.0f64;
+            let mut steady_clone_ms = 0.0f64;
+            let mut steady_write_ms = 0.0f64;
+            let mut steady_cnt = 0u32;
+            let run_start = observe::local_cow_metrics_snapshot();
+
+            for r in 1..=rounds {
+                let parent = format!("v{}", r - 1);
+                let child = format!("v{r}");
+                let before = observe::local_cow_metrics_snapshot();
+                let t_clone = Instant::now();
+                local::clone(&dir, &parent, &child, 0, false).unwrap();
+                let clone_ms = t_clone.elapsed().as_secs_f64() * 1000.0;
+                total_clone_ms += clone_ms;
+
+                let backend = LocalBackend::open(&dir, false).unwrap();
+                backend.set_local_cow_remap(cow_remap);
+                let sess = backend.open(&child, false).unwrap();
+                let t_write = Instant::now();
+                for _ in 0..writes_per_round {
+                    let p = if hot_cold {
+                        let sel = next_rand(&mut rng) % 100;
+                        if sel < 80 {
+                            (next_rand(&mut rng) as usize) % hot_pages
+                        } else {
+                            hot_pages + ((next_rand(&mut rng) as usize) % cold_pages)
+                        }
+                    } else {
+                        (next_rand(&mut rng) as usize) % init_pages
+                    };
+                    sess.pwrite(&page_buf, (p * BLOCK_SIZE) as u64, IoFlags::default())
+                        .unwrap();
+                }
+                sess.flush().unwrap();
+                let write_ms = t_write.elapsed().as_secs_f64() * 1000.0;
+                total_write_ms += write_ms;
+                drop(sess);
+                drop(backend);
+
+                if r >= 4 {
+                    steady_clone_ms += clone_ms;
+                    steady_write_ms += write_ms;
+                    steady_cnt += 1;
+                }
+                if r > 3 {
+                    let _ = fs::remove_file(dir.join(format!("v{}", r - 3)));
+                }
+
+                if matches!(r, 1 | 5 | 10) {
+                    let after = observe::local_cow_metrics_snapshot();
+                    let ext = count_extents(&dir.join(&child));
+                    eprintln!(
+                        "[{label:12} | {mode:8}] r={r:2} | ext={ext:7} | clone={clone_ms:7.1}ms | write={write_ms:7.1}ms | oop={} recl={} mig={} brk={}",
+                        after.0 - before.0,
+                        after.1 - before.1,
+                        after.3 - before.3,
+                        after.4 - before.4,
+                    );
+                }
+            }
+
+            let final_ext = count_extents(&dir.join("v10"));
+            assert_file_check_clean(&dir.join("v10"));
+            let end = observe::local_cow_metrics_snapshot();
+            let total_fg_writes = (writes_per_round as f64) * (rounds as f64);
+            let total_mig = (end.3 - run_start.3) as f64;
+            let wa = 1.0 + total_mig / total_fg_writes;
+            eprintln!(
+                "SUMMARY [{label:12} | {mode:8}] | ext_v10={final_ext:7} | steady_clone(r4..10)={:7.1}ms | steady_write(r4..10)={:7.1}ms | total={:5.1}s (clone={:5.1}s write={:5.1}s) | WA={wa:.2}x | recl={} brk={} | check=clean",
+                steady_clone_ms / (steady_cnt as f64),
+                steady_write_ms / (steady_cnt as f64),
+                (total_clone_ms + total_write_ms) / 1000.0,
+                total_clone_ms / 1000.0,
+                total_write_ms / 1000.0,
+                end.1 - run_start.1,
+                end.4 - run_start.4,
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
