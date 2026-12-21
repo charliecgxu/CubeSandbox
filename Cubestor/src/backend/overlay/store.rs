@@ -1459,6 +1459,40 @@ impl Image {
         Ok(reclaimed)
     }
 
+    /// Losslessly unshare a single lowest-occupancy (`<= 80%` live) shared band
+    /// in place via `fallocate(FALLOC_FL_UNSHARE_RANGE)` so GC and foreground
+    /// allocation can bootstrap when zero `Private` bands exist (e.g., on a
+    /// legacy volume first opened with `local-cow-remap = true`).
+    fn bootstrap_private_band_locked(&mut self, chunk_filter: Option<usize>) -> Result<bool> {
+        self.ensure_cow_live_initialized()?;
+        let Some(band_idx) = self.cow_bands.as_ref().and_then(|t| {
+            t.pick_gc_victims(chunk_filter, COW_GC_MAX_OCCUPANCY_PCT, 1)
+                .into_iter()
+                .next()
+        }) else {
+            return Ok(false);
+        };
+        let (off, len, chunk, start_blk, end_blk) = {
+            let tracker = self.cow_bands.as_ref().unwrap();
+            let (off, len) = tracker.band_byte_range(band_idx);
+            let (chunk, start_blk, end_blk) = tracker.band_block_range(band_idx);
+            (off, len, chunk, start_blk, end_blk)
+        };
+        if fallocate_unshare_keep_size(self.local_fd.as_raw_fd(), off, len).is_err() {
+            return Ok(false);
+        }
+        let first_page = alloc_page_for_block(start_blk, self.block_size);
+        let last_page = alloc_page_for_block(end_blk, self.block_size);
+        let alloc_pages = self.alloc_pages;
+        for local_page in first_page..=last_page {
+            page_bit_clear(&mut self.alloc_page_full, chunk * alloc_pages + local_page);
+        }
+        if let Some(tracker) = &mut self.cow_bands {
+            tracker.on_band_unshared(band_idx);
+        }
+        Ok(true)
+    }
+
     /// Claim a target physical block for writing `page` whose current
     /// `local_map` entry is `ent`.
     /// Returns `(target_blk, is_fresh_alloc)`.
@@ -1494,6 +1528,15 @@ impl Image {
                             return Ok((new_blk, true));
                         }
                     }
+                    // Zero-private-band bootstrap: if an eligible <= 80%-live
+                    // shared band exists (e.g., legacy clone with 0 empty bands),
+                    // losslessly unshare 1 band in place before tripping the
+                    // high-occupancy circuit breaker.
+                    if self.bootstrap_private_band_locked(Some(chunk))? {
+                        if let Ok(new_blk) = self.alloc_block(chunk) {
+                            return Ok((new_blk, true));
+                        }
+                    }
                     // High-occupancy circuit breaker: no private space is
                     // available, so gracefully fall back to in-place overwrite
                     // rather than returning ENOSPC on an overwrite.
@@ -1506,7 +1549,9 @@ impl Image {
         match self.block_for_unmapped(page) {
             Ok(claimed) => Ok(claimed),
             Err(err) if err.errno == libc::ENOSPC && self.cow_bands.is_some() => {
-                if self.reclaim_cow_zero_bands_locked(COW_GC_ZERO_BATCH)? > 0 {
+                if self.reclaim_cow_zero_bands_locked(COW_GC_ZERO_BATCH)? > 0
+                    || self.bootstrap_private_band_locked(Some(chunk))?
+                {
                     self.block_for_unmapped(page)
                 } else {
                     Err(err)
@@ -1524,6 +1569,16 @@ impl Image {
                 .cow_bands
                 .as_ref()
                 .is_some_and(|tracker| tracker.needs_bg_gc(chunk_filter))
+    }
+
+    #[inline]
+    fn cow_needs_bg_gc_to_high(&self, chunk_filter: Option<usize>) -> bool {
+        !self.shared_fallback
+            && !self.device_writes_closed()
+            && self
+                .cow_bands
+                .as_ref()
+                .is_some_and(|tracker| tracker.needs_bg_gc_to_high(chunk_filter))
     }
 
     /// Single `local_map` scan to collect reverse `(page, physical_blk)` lists
@@ -4209,11 +4264,11 @@ fn cow_gc_worker_loop(
             break;
         };
         while !stop.load(Ordering::Acquire) {
-            match migrate_one_cow_band(&entry, None, &stop) {
+            match migrate_cow_band_batch(&entry, None, COW_GC_ZERO_BATCH, &stop) {
                 Ok(true) => {
                     let more = {
                         let img = read_unpoison(&entry.inner);
-                        img.cow_needs_bg_gc(None)
+                        img.cow_needs_bg_gc_to_high(None)
                     };
                     if !more {
                         break;
@@ -4225,226 +4280,574 @@ fn cow_gc_worker_loop(
     }
 }
 
-/// Reclaim dead (`live == 0`) shared bands or migrate one low-occupancy shared
-/// band (`<= 80%` live) into private sequential space, flushing metadata + data
-/// (`fdatasync` crash barrier) before punching the 2 MiB band.
+/// Lock-free `fdatasync` crash barrier coordinated via `entry.flush_gate`,
+/// extracting dirty metadata under a brief `entry.inner` write lock and
+/// executing `plan.execute(fd)` (`pwrite` + `fdatasync`) with NO `entry.inner`
+/// lock held.
+fn flush_image_entry_barrier(entry: &ImageEntry) -> Result<()> {
+    let _flush = crate::perf::enter_exclusive_stage(crate::perf::Stage::Flush);
+    loop {
+        let mut gate = lock_unpoison(&entry.flush_gate);
+        if gate.running {
+            let epoch = gate.epoch;
+            #[cfg(test)]
+            if let Some(tx) = &gate.on_wait {
+                tx.send(()).unwrap();
+            }
+            while gate.running && gate.epoch == epoch {
+                gate = entry
+                    .flush_cv
+                    .wait(gate)
+                    .unwrap_or_else(|err| err.into_inner());
+            }
+            // A newer round may have taken our dirty flags but not yet
+            // completed fdatasync. Only trust a clean image at an idle gate.
+            if !gate.running && !read_unpoison(&entry.inner).dirty() {
+                return Ok(());
+            }
+            continue;
+        }
+        gate.running = true;
+        drop(gate);
+        let result = flush_image_entry_once(entry);
+        let mut gate = lock_unpoison(&entry.flush_gate);
+        gate.running = false;
+        gate.epoch = gate.epoch.wrapping_add(1);
+        entry.flush_cv.notify_all();
+        return result;
+    }
+}
+
+fn flush_image_entry_once(entry: &ImageEntry) -> Result<()> {
+    let fd = read_unpoison(&entry.inner).local_fd.as_raw_fd();
+    let generation = entry.data_io.writebehind.snapshot_gen();
+    let plan = {
+        let mut img = write_unpoison(&entry.inner);
+        img.extract_flush_plan()?
+    };
+    let Some(plan) = plan else {
+        let name = read_unpoison(&entry.inner).name.clone();
+        fdatasync_fd(fd).map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
+        entry.data_io.writebehind.clear_if_unchanged(generation);
+        return Ok(());
+    };
+    let sync_shared = plan.sync_shared;
+    if let Err(err) = plan.execute(fd) {
+        plan.restore(&mut write_unpoison(&entry.inner));
+        return Err(err);
+    }
+    entry.data_io.writebehind.clear_if_unchanged(generation);
+    if sync_shared {
+        let result = read_unpoison(&entry.inner).fdatasync_shared();
+        if let Err(err) = result {
+            write_unpoison(&entry.inner).shared_data_dirty = true;
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Execute ONE lock-free `fdatasync` crash barrier + lock-free 2 MiB
+/// `punch_hole` batch for all `migrated` bands plus up to `COW_GC_ZERO_BATCH`
+/// dead (`live == 0`) bands from `zero_queue`.
+///
+/// Safe without holding `entry.inner` during `fdatasync` / `punch_hole` because
+/// every band in the batch has `gc_in_progress == true` (blocking allocation)
+/// and `live_count == 0` (no `local_map` entry references any block in it).
+fn flush_cow_band_batch_lockfree(entry: &ImageEntry, migrated: &[(usize, u64)]) -> Result<usize> {
+    struct BandPunchPlan {
+        band_idx: usize,
+        off: u64,
+        len: u64,
+        chunk: usize,
+        start_blk: u32,
+        end_blk: u32,
+        zero_live: bool,
+        migrated_blocks: u64,
+    }
+
+    let (local_fd, plans) = {
+        let mut img = write_unpoison(&entry.inner);
+        if img.shared_fallback || img.device_writes_closed() || img.cow_bands.is_none() {
+            if let Some(t) = &mut img.cow_bands {
+                for &(band_idx, _) in migrated {
+                    t.cancel_band_gc(band_idx);
+                }
+            }
+            return Ok(0);
+        }
+        let zero_bands = img
+            .cow_bands
+            .as_mut()
+            .unwrap()
+            .take_zero_bands(COW_GC_ZERO_BATCH);
+        if migrated.is_empty() && zero_bands.is_empty() {
+            return Ok(0);
+        }
+        let tracker = img.cow_bands.as_ref().unwrap();
+        let mut plans = Vec::with_capacity(migrated.len() + zero_bands.len());
+        for &(band_idx, migrated_blocks) in migrated {
+            let (off, len) = tracker.band_byte_range(band_idx);
+            let (chunk, start_blk, end_blk) = tracker.band_block_range(band_idx);
+            plans.push(BandPunchPlan {
+                band_idx,
+                off,
+                len,
+                chunk,
+                start_blk,
+                end_blk,
+                zero_live: false,
+                migrated_blocks,
+            });
+        }
+        for band_idx in zero_bands {
+            let (off, len) = tracker.band_byte_range(band_idx);
+            let (chunk, start_blk, end_blk) = tracker.band_block_range(band_idx);
+            plans.push(BandPunchPlan {
+                band_idx,
+                off,
+                len,
+                chunk,
+                start_blk,
+                end_blk,
+                zero_live: true,
+                migrated_blocks: 0,
+            });
+        }
+        (Arc::clone(&img.local_fd), plans)
+    };
+
+    // Crash-safety barrier: new mappings and data MUST be durable on disk
+    // before punching any of the 2 MiB bands (runs lock-free via flush_gate).
+    if let Err(err) = flush_image_entry_barrier(entry) {
+        let mut img = write_unpoison(&entry.inner);
+        if let Some(t) = &mut img.cow_bands {
+            for p in &plans {
+                t.cancel_band_gc(p.band_idx);
+            }
+        }
+        return Err(err);
+    }
+
+    // Lock-free 2 MiB hole punches (`gc_in_progress == true` guards each band).
+    let fd = local_fd.as_raw_fd();
+    for p in &plans {
+        let _ = try_punch_hole(fd, p.off, p.len);
+    }
+
+    // Brief write-lock commit: clear `alloc_page_full` and publish bands as `Private`.
+    let mut img = write_unpoison(&entry.inner);
+    let alloc_pages = img.alloc_pages;
+    let block_size = img.block_size;
+    let mut reclaimed = 0usize;
+    for p in &plans {
+        let first_page = alloc_page_for_block(p.start_blk, block_size);
+        let last_page = alloc_page_for_block(p.end_blk, block_size);
+        for local_page in first_page..=last_page {
+            page_bit_clear(&mut img.alloc_page_full, p.chunk * alloc_pages + local_page);
+        }
+        if p.chunk < img.prealloc_end.len() {
+            img.prealloc_end[p.chunk] =
+                img.prealloc_end[p.chunk].min(p.start_blk.saturating_sub(1));
+        }
+        if let Some(tracker) = &mut img.cow_bands {
+            tracker.on_band_reclaimed(p.band_idx);
+        }
+        observe::local_cow_gc_band_reclaimed(p.zero_live, p.migrated_blocks);
+        reclaimed += 1;
+    }
+    Ok(reclaimed)
+}
+
+/// Reclaim dead (`live == 0`) shared bands or migrate a batch of up to
+/// `max_batch` low-occupancy shared bands (`<= 80%` live) into private
+/// sequential space, amortizing them into a SINGLE lock-free `fdatasync` crash
+/// barrier before punching all drained 2 MiB bands together.
 ///
 /// MUST be called with NO `entry.page_locks` and NO `entry.inner` lock held.
-fn migrate_one_cow_band(
+fn migrate_cow_band_batch(
     entry: &Arc<ImageEntry>,
     chunk_filter: Option<usize>,
+    max_batch: usize,
     stop: &AtomicBool,
 ) -> Result<bool> {
-    if stop.load(Ordering::Acquire) {
+    const COW_GC_WRITE_BATCH: usize = 64;
+    if stop.load(Ordering::Acquire) || max_batch == 0 {
         return Ok(false);
     }
 
-    // Step 1: fast path — drain any already-empty bands (zero migration) or
-    // pick a cached / freshly scanned low-occupancy victim band.
-    let (band_idx, pages, local_fd, data_fd, data_begin, block_size, chunk) = {
-        let mut img = write_unpoison(&entry.inner);
-        if img.shared_fallback || img.device_writes_closed() || img.cow_bands.is_none() {
-            return Ok(false);
-        }
-        if img.reclaim_cow_zero_bands_locked(COW_GC_ZERO_BATCH)? > 0 {
-            return Ok(true);
-        }
-        let victim = {
-            let cached = img
-                .cow_bands
-                .as_mut()
-                .and_then(|t| t.pop_cached_victim(chunk_filter));
-            if cached.is_some() {
-                cached
-            } else {
-                let _ = img.collect_cow_gc_victims_locked(chunk_filter, COW_GC_TOPK_CACHE)?;
-                img.cow_bands
-                    .as_mut()
-                    .and_then(|t| t.pop_cached_victim(chunk_filter))
-            }
-        };
-        let Some((band_idx, pages)) = victim else {
-            return Ok(false);
-        };
-        let started = img
-            .cow_bands
-            .as_mut()
-            .is_some_and(|t| t.begin_band_gc(band_idx));
-        if !started {
-            return Ok(false);
-        }
-        let (chunk, _, _) = img.cow_bands.as_ref().unwrap().band_block_range(band_idx);
-        let data_begin = img.chunk_data_begin(chunk);
-        (
-            band_idx,
-            pages,
-            Arc::clone(&img.local_fd),
-            img.data_write_fd(),
-            data_begin,
-            img.block_size as usize,
-            chunk,
-        )
-    };
-
-    // Step 2: lock-free coalesced pread of surviving blocks in `band_idx`.
-    let mut read_bufs: Vec<(u64, u32, Vec<u8>)> = Vec::with_capacity(pages.len());
-    let mut idx = 0usize;
-    while idx < pages.len() {
-        if stop.load(Ordering::Acquire) {
-            let mut img = write_unpoison(&entry.inner);
-            if let Some(t) = &mut img.cow_bands {
-                t.cancel_band_gc(band_idx);
-            }
-            return Ok(false);
-        }
-        let start_blk = pages[idx].1;
-        let mut run = 1usize;
-        while idx + run < pages.len() && run < 256 && pages[idx + run].1 == start_blk + run as u32 {
-            run += 1;
-        }
-        let mut buf = vec![0u8; run * block_size];
-        let off = data_begin + u64::from(start_blk - 1) * (block_size as u64);
-        if let Err(err) = pread_full(local_fd.as_raw_fd(), &mut buf, off) {
-            let mut img = write_unpoison(&entry.inner);
-            if let Some(t) = &mut img.cow_bands {
-                t.cancel_band_gc(band_idx);
-            }
-            return Err(Error::from_io("cow gc pread", err));
-        }
-        for k in 0..run {
-            let (page, blk) = pages[idx + k];
-            read_bufs.push((
-                page,
-                blk,
-                buf[k * block_size..(k + 1) * block_size].to_vec(),
-            ));
-        }
-        idx += run;
+    // Fast path: if dead bands are already queued in `zero_queue`, reclaim them
+    // immediately in a single lock-free `fdatasync` + `punch_hole` batch.
+    if flush_cow_band_batch_lockfree(entry, &[])? > 0 {
+        return Ok(true);
     }
 
-    // Step 3: per-page commit under exact foreground lock order
-    // (`page_lock -> img.inner`), with NO `img.inner` lock held across pwrite.
-    let mut migrated = 0u64;
-    for (page, old_blk, data) in read_bufs {
-        if stop.load(Ordering::Acquire) {
+    let mut migrated_done: Vec<(usize, u64)> = Vec::new();
+
+    while migrated_done.len() < max_batch && !stop.load(Ordering::Acquire) {
+        // Step 1: pop a cached victim (or run one `local_map` scan to refill
+        // the Top-K victim cache) if enough private space exists to absorb it.
+        let picked = {
+            let mut img = write_unpoison(&entry.inner);
+            if img.shared_fallback || img.device_writes_closed() || img.cow_bands.is_none() {
+                None
+            } else {
+                let has_cached = img
+                    .cow_bands
+                    .as_ref()
+                    .and_then(|t| t.peek_cached_victim_info(chunk_filter))
+                    .is_some();
+                if !has_cached {
+                    let _ = img.collect_cow_gc_victims_locked(chunk_filter, COW_GC_TOPK_CACHE)?;
+                }
+                let next_info = img
+                    .cow_bands
+                    .as_ref()
+                    .and_then(|t| t.peek_cached_victim_info(chunk_filter));
+                match next_info {
+                    None => None,
+                    Some((v_chunk, v_pages)) => {
+                        const COW_GC_FG_HEADROOM: usize = 64;
+                        let free_blks = img
+                            .cow_bands
+                            .as_ref()
+                            .unwrap()
+                            .free_private_blocks_in_chunk(v_chunk);
+                        if !migrated_done.is_empty()
+                            && free_blks < v_pages.saturating_add(COW_GC_FG_HEADROOM)
+                        {
+                            // Flush the already-migrated batch first to free
+                            // contiguous 2 MiB private bands before migrating more.
+                            None
+                        } else if migrated_done.is_empty() && free_blks < v_pages {
+                            // Zero/insufficient private space bootstrap:
+                            // losslessly unshare 1 lowest-live band in place so
+                            // GC can start even on legacy 0-free-band clones.
+                            if img.bootstrap_private_band_locked(Some(v_chunk))? {
+                                return Ok(true);
+                            }
+                            None
+                        } else {
+                            let victim = img
+                                .cow_bands
+                                .as_mut()
+                                .and_then(|t| t.pop_cached_victim(chunk_filter));
+                            if let Some((band_idx, pages)) = victim {
+                                let started = img
+                                    .cow_bands
+                                    .as_mut()
+                                    .is_some_and(|t| t.begin_band_gc(band_idx));
+                                if started {
+                                    let (chunk, _, _) =
+                                        img.cow_bands.as_ref().unwrap().band_block_range(band_idx);
+                                    let data_begin = img.chunk_data_begin(chunk);
+                                    Some((
+                                        band_idx,
+                                        pages,
+                                        Arc::clone(&img.local_fd),
+                                        img.data_write_fd(),
+                                        data_begin,
+                                        img.block_size as usize,
+                                        chunk,
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        let Some((band_idx, pages, local_fd, data_fd, data_begin, block_size, chunk)) = picked
+        else {
+            break;
+        };
+
+        // Step 2: lock-free coalesced pread of surviving blocks in `band_idx`.
+        let mut read_bufs: Vec<(u64, u32, Vec<u8>)> = Vec::with_capacity(pages.len());
+        let mut read_aborted = false;
+        let mut idx = 0usize;
+        while idx < pages.len() {
+            if stop.load(Ordering::Acquire) {
+                read_aborted = true;
+                break;
+            }
+            let start_blk = pages[idx].1;
+            let mut run = 1usize;
+            while idx + run < pages.len()
+                && run < 256
+                && pages[idx + run].1 == start_blk + run as u32
+            {
+                run += 1;
+            }
+            let mut buf = vec![0u8; run * block_size];
+            let off = data_begin + u64::from(start_blk - 1) * (block_size as u64);
+            if let Err(err) = pread_full(local_fd.as_raw_fd(), &mut buf, off) {
+                {
+                    let mut img = write_unpoison(&entry.inner);
+                    if let Some(t) = &mut img.cow_bands {
+                        t.cancel_band_gc(band_idx);
+                    }
+                }
+                if !migrated_done.is_empty() {
+                    let _ = flush_cow_band_batch_lockfree(entry, &migrated_done);
+                }
+                return Err(Error::from_io("cow gc pread", err));
+            }
+            for k in 0..run {
+                let (page, blk) = pages[idx + k];
+                read_bufs.push((
+                    page,
+                    blk,
+                    buf[k * block_size..(k + 1) * block_size].to_vec(),
+                ));
+            }
+            idx += run;
+        }
+        if read_aborted {
             let mut img = write_unpoison(&entry.inner);
             if let Some(t) = &mut img.cow_bands {
                 t.cancel_band_gc(band_idx);
             }
-            return Ok(false);
+            break;
         }
-        let _page_guard = lock_page(&entry.page_locks, page as usize);
-        let claim = {
+
+        // Step 3: batched coalesced claim -> lock-free contiguous pwrite ->
+        // lock-ordered (`page_locks -> img.inner`) commit in 64-block (256 KiB)
+        // chunks, cutting `pwrite` syscalls and write-lock acquisitions by ~64x.
+        let mut migrated = 0u64;
+        let mut band_aborted = false;
+        let mut pos = 0usize;
+        while pos < read_bufs.len() {
+            if stop.load(Ordering::Acquire) {
+                band_aborted = true;
+                break;
+            }
+            let end = (pos + COW_GC_WRITE_BATCH).min(read_bufs.len());
+
+            // 3a: allocate target private blocks in one brief write-lock pass.
+            let mut claimed: Vec<(usize, u64, u32, u32)> = Vec::with_capacity(end - pos);
+            let mut fatal_err: Option<Error> = None;
+            {
+                let mut img = write_unpoison(&entry.inner);
+                if img.shared_fallback || img.device_writes_closed() {
+                    band_aborted = true;
+                } else {
+                    for item_idx in pos..end {
+                        let (page, old_blk, _) = &read_bufs[item_idx];
+                        let ent = match img.local_map_get(*page) {
+                            Ok(ent) => ent,
+                            Err(err) => {
+                                fatal_err = Some(err);
+                                break;
+                            }
+                        };
+                        if !cubestor_is_block(ent) || cubestor_block(ent) != *old_blk {
+                            continue;
+                        }
+                        if !migrated_done.is_empty()
+                            && img
+                                .cow_bands
+                                .as_ref()
+                                .is_some_and(|t| t.free_private_blocks_in_chunk(chunk) <= 16)
+                        {
+                            band_aborted = true;
+                            break;
+                        }
+                        match img.alloc_block(chunk) {
+                            Ok(new_blk) => claimed.push((item_idx, *page, ent, new_blk)),
+                            Err(err) if err.errno == libc::ENOSPC => {
+                                band_aborted = true;
+                                break;
+                            }
+                            Err(err) => {
+                                fatal_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(err) = fatal_err {
+                {
+                    let mut img = write_unpoison(&entry.inner);
+                    for &(_, page, _, new_blk) in &claimed {
+                        img.release_claim(page, new_blk, true);
+                    }
+                    if let Some(t) = &mut img.cow_bands {
+                        t.cancel_band_gc(band_idx);
+                    }
+                }
+                if !migrated_done.is_empty() {
+                    let _ = flush_cow_band_batch_lockfree(entry, &migrated_done);
+                }
+                return Err(err);
+            }
+            if claimed.is_empty() {
+                if band_aborted {
+                    break;
+                }
+                pos = end;
+                continue;
+            }
+
+            // 3b: lock-free coalesced `pwrite` for each contiguous `new_blk` run
+            // (typically ONE single 256 KiB write syscall per 64-block batch!).
+            let mut write_err: Option<io::Error> = None;
+            let mut c_idx = 0usize;
+            while c_idx < claimed.len() {
+                let start_blk = claimed[c_idx].3;
+                let mut run = 1usize;
+                while c_idx + run < claimed.len()
+                    && claimed[c_idx + run].3 == start_blk + run as u32
+                {
+                    run += 1;
+                }
+                let res = if run == 1 {
+                    let item_idx = claimed[c_idx].0;
+                    entry
+                        .data_io
+                        .write(data_fd, data_begin, start_blk, &read_bufs[item_idx].2)
+                } else {
+                    let mut coal = Vec::with_capacity(run * block_size);
+                    for k in 0..run {
+                        coal.extend_from_slice(&read_bufs[claimed[c_idx + k].0].2);
+                    }
+                    entry.data_io.write(data_fd, data_begin, start_blk, &coal)
+                };
+                if let Err(err) = res {
+                    write_err = Some(err);
+                    break;
+                }
+                c_idx += run;
+            }
+            if let Some(err) = write_err {
+                {
+                    let mut img = write_unpoison(&entry.inner);
+                    for &(_, page, _, new_blk) in &claimed {
+                        img.release_claim(page, new_blk, true);
+                    }
+                    if let Some(t) = &mut img.cow_bands {
+                        t.cancel_band_gc(band_idx);
+                    }
+                }
+                if !migrated_done.is_empty() {
+                    let _ = flush_cow_band_batch_lockfree(entry, &migrated_done);
+                }
+                return Err(Error::from_io("cow gc pwrite", err));
+            }
+
+            // 3c: commit the whole batch in exact lock order
+            // (`page_locks (ascending stripe order) -> img.inner`).
+            let commit_pages: Vec<u64> = claimed.iter().map(|&(_, page, _, _)| page).collect();
+            let _page_guards = lock_page_set(&entry.page_locks, &commit_pages);
+            let mut commit_err: Option<Error> = None;
+            {
+                let mut img = write_unpoison(&entry.inner);
+                if img.shared_fallback || img.device_writes_closed() {
+                    for &(_, page, _, new_blk) in &claimed {
+                        img.release_claim(page, new_blk, true);
+                    }
+                    band_aborted = true;
+                } else {
+                    for &(_, page, prev_ent, new_blk) in &claimed {
+                        if commit_err.is_some() {
+                            img.release_claim(page, new_blk, true);
+                            continue;
+                        }
+                        let cur_ent = match img.local_map_get(page) {
+                            Ok(cur) => cur,
+                            Err(err) => {
+                                img.release_claim(page, new_blk, true);
+                                commit_err = Some(err);
+                                continue;
+                            }
+                        };
+                        if cur_ent != prev_ent {
+                            img.release_claim(page, new_blk, true);
+                            continue;
+                        }
+                        // Preserve `CUBESTOR_FROM_SHARED` and leave `delta` / `crc`
+                        // intact since logical bytes and sync dirtiness did not change.
+                        let new_ent = new_blk | (prev_ent & CUBESTOR_FROM_SHARED);
+                        if let Err(err) = img.local_map_set(page, new_ent) {
+                            img.release_claim(page, new_blk, true);
+                            commit_err = Some(err);
+                            continue;
+                        }
+                        img.mark_map(page);
+                        if let Err(err) = img.on_local_map_transition(chunk, prev_ent, new_ent) {
+                            commit_err = Some(err);
+                            continue;
+                        }
+                        img.data_dirty = true;
+                        migrated += 1;
+                    }
+                }
+            }
+            drop(_page_guards);
+            if let Some(err) = commit_err {
+                {
+                    let mut img = write_unpoison(&entry.inner);
+                    if let Some(t) = &mut img.cow_bands {
+                        t.cancel_band_gc(band_idx);
+                    }
+                }
+                if !migrated_done.is_empty() {
+                    let _ = flush_cow_band_batch_lockfree(entry, &migrated_done);
+                }
+                return Err(err);
+            }
+            if band_aborted {
+                break;
+            }
+            pos = end;
+        }
+
+        if band_aborted {
+            let mut img = write_unpoison(&entry.inner);
+            if let Some(t) = &mut img.cow_bands {
+                t.cancel_band_gc(band_idx);
+            }
+            break;
+        }
+
+        let band_empty = {
             let mut img = write_unpoison(&entry.inner);
             if img.shared_fallback || img.device_writes_closed() {
                 if let Some(t) = &mut img.cow_bands {
                     t.cancel_band_gc(band_idx);
                 }
-                return Ok(false);
-            }
-            let ent = img.local_map_get(page)?;
-            if !cubestor_is_block(ent) || cubestor_block(ent) != old_blk {
-                // Foreground concurrently modified or zeroed this page — skip.
-                None
-            } else {
-                match img.alloc_block(chunk) {
-                    Ok(new_blk) => Some((new_blk, ent)),
-                    Err(err) if err.errno == libc::ENOSPC => {
-                        if let Some(t) = &mut img.cow_bands {
-                            t.cancel_band_gc(band_idx);
-                        }
-                        return Ok(false);
-                    }
-                    Err(err) => {
-                        if let Some(t) = &mut img.cow_bands {
-                            t.cancel_band_gc(band_idx);
-                        }
-                        return Err(err);
-                    }
+                false
+            } else if img
+                .cow_bands
+                .as_ref()
+                .is_none_or(|t| t.band_live(band_idx) > 0)
+            {
+                if let Some(t) = &mut img.cow_bands {
+                    t.cancel_band_gc(band_idx);
                 }
+                false
+            } else {
+                true
             }
         };
-        let Some((new_blk, prev_ent)) = claim else {
-            continue;
-        };
-        if let Err(err) = entry.data_io.write(data_fd, data_begin, new_blk, &data) {
-            let mut img = write_unpoison(&entry.inner);
-            img.release_claim(page, new_blk, true);
-            if let Some(t) = &mut img.cow_bands {
-                t.cancel_band_gc(band_idx);
-            }
-            return Err(Error::from_io("cow gc pwrite", err));
+        if band_empty {
+            migrated_done.push((band_idx, migrated));
         }
-        let mut img = write_unpoison(&entry.inner);
-        if img.shared_fallback || img.device_writes_closed() {
-            img.release_claim(page, new_blk, true);
-            if let Some(t) = &mut img.cow_bands {
-                t.cancel_band_gc(band_idx);
-            }
-            return Ok(false);
-        }
-        // Re-verify `local_map[page]` is still `prev_ent` (it must be since we
-        // held `_page_guard` continuously, unless fallback cleared it).
-        let cur_ent = img.local_map_get(page)?;
-        if cur_ent != prev_ent {
-            img.release_claim(page, new_blk, true);
-            continue;
-        }
-        // Preserve `CUBESTOR_FROM_SHARED` and leave `delta` / `crc` intact
-        // since the logical bytes and sync dirtiness did not change.
-        let new_ent = new_blk | (prev_ent & CUBESTOR_FROM_SHARED);
-        img.local_map_set(page, new_ent)?;
-        img.mark_map(page);
-        let _ = img.on_local_map_transition(chunk, prev_ent, new_ent)?;
-        img.data_dirty = true;
-        migrated += 1;
     }
 
-    // Step 4: crash barrier (`fdatasync`) + 2 MiB `punch_hole` + mark `Private`.
-    let mut img = write_unpoison(&entry.inner);
-    if img.shared_fallback || img.device_writes_closed() {
-        if let Some(t) = &mut img.cow_bands {
-            t.cancel_band_gc(band_idx);
-        }
+    if migrated_done.is_empty() {
         return Ok(false);
     }
-    let still_live = img
-        .cow_bands
-        .as_ref()
-        .is_none_or(|t| t.band_live(band_idx) > 0);
-    if still_live {
-        if let Some(t) = &mut img.cow_bands {
-            t.cancel_band_gc(band_idx);
-        }
-        return Ok(false);
-    }
-    if let Err(err) = img.flush_locked() {
-        if let Some(t) = &mut img.cow_bands {
-            t.cancel_band_gc(band_idx);
-        }
-        return Err(err);
-    }
-    let (off, len, start_blk, end_blk) = {
-        let tracker = img.cow_bands.as_ref().unwrap();
-        let (off, len) = tracker.band_byte_range(band_idx);
-        let (_, start_blk, end_blk) = tracker.band_block_range(band_idx);
-        (off, len, start_blk, end_blk)
-    };
-    let _ = try_punch_hole(img.local_fd.as_raw_fd(), off, len);
-    let first_page = alloc_page_for_block(start_blk, img.block_size);
-    let last_page = alloc_page_for_block(end_blk, img.block_size);
-    let alloc_pages = img.alloc_pages;
-    for local_page in first_page..=last_page {
-        page_bit_clear(&mut img.alloc_page_full, chunk * alloc_pages + local_page);
-    }
-    if chunk < img.prealloc_end.len() {
-        img.prealloc_end[chunk] = img.prealloc_end[chunk].min(start_blk.saturating_sub(1));
-    }
-    if let Some(t) = &mut img.cow_bands {
-        t.on_band_reclaimed(band_idx);
-    }
-    observe::local_cow_gc_band_reclaimed(false, migrated);
-    Ok(true)
+
+    // Step 4: ONE lock-free batched `fdatasync` crash barrier + lock-free 2 MiB
+    // `punch_hole` for every migrated band plus any queued zero-live bands!
+    Ok(flush_cow_band_batch_lockfree(entry, &migrated_done)? > 0)
 }
 
 #[allow(dead_code)]
@@ -4456,6 +4859,23 @@ enum PageGuards<G> {
 
 fn lock_page(locks: &[RwLock<()>], page: usize) -> RwLockWriteGuard<'_, ()> {
     write_unpoison(&locks[page % locks.len()])
+}
+
+/// Acquire write locks for an arbitrary set of `pages` in strictly ascending
+/// stripe index order without duplicates, preserving the exact deadlock-free
+/// ordering of `lock_page_range`.
+fn lock_page_set<'a>(locks: &'a [RwLock<()>], pages: &[u64]) -> Vec<RwLockWriteGuard<'a, ()>> {
+    let n = locks.len();
+    if pages.is_empty() || n == 0 {
+        return Vec::new();
+    }
+    let mut stripes: Vec<usize> = pages.iter().map(|&p| (p % n as u64) as usize).collect();
+    stripes.sort_unstable();
+    stripes.dedup();
+    stripes
+        .into_iter()
+        .map(|s| write_unpoison(&locks[s]))
+        .collect()
 }
 
 /// Acquire page-stripe locks covering `[start_page, start_page + count)`
@@ -6265,7 +6685,7 @@ impl ExportSession {
             }
             chunk
         };
-        let _ = migrate_one_cow_band(&self.img, Some(target_chunk), &self.img.cow_gc_stop);
+        let _ = migrate_cow_band_batch(&self.img, Some(target_chunk), 2, &self.img.cow_gc_stop);
     }
 
     fn write_partial_page<F>(&self, page: u64, scratch: &mut [u8], mutate: F) -> Result<()>
@@ -6814,68 +7234,7 @@ impl ExportSession {
     }
 
     fn flush_inner(&self) -> Result<()> {
-        let _flush = crate::perf::enter_exclusive_stage(crate::perf::Stage::Flush);
-        loop {
-            let mut gate = lock_unpoison(&self.img.flush_gate);
-            if gate.running {
-                let epoch = gate.epoch;
-                #[cfg(test)]
-                if let Some(tx) = &gate.on_wait {
-                    tx.send(()).unwrap();
-                }
-                while gate.running && gate.epoch == epoch {
-                    gate = self
-                        .img
-                        .flush_cv
-                        .wait(gate)
-                        .unwrap_or_else(|err| err.into_inner());
-                }
-                // A newer round may have taken our dirty flags but not yet
-                // completed fdatasync. Only trust a clean image at an idle gate.
-                if !gate.running && !read_unpoison(&self.img.inner).dirty() {
-                    return Ok(());
-                }
-                continue;
-            }
-            gate.running = true;
-            drop(gate);
-            let result = self.flush_once();
-            let mut gate = lock_unpoison(&self.img.flush_gate);
-            gate.running = false;
-            gate.epoch = gate.epoch.wrapping_add(1);
-            self.img.flush_cv.notify_all();
-            return result;
-        }
-    }
-
-    fn flush_once(&self) -> Result<()> {
-        let fd = read_unpoison(&self.img.inner).local_fd.as_raw_fd();
-        let generation = self.img.data_io.writebehind.snapshot_gen();
-        let plan = {
-            let mut img = write_unpoison(&self.img.inner);
-            img.extract_flush_plan()?
-        };
-        let Some(plan) = plan else {
-            let name = read_unpoison(&self.img.inner).name.clone();
-            fdatasync_fd(fd).map_err(|e| Error::from_io(&format!("fdatasync {name}"), e))?;
-            self.img.data_io.writebehind.clear_if_unchanged(generation);
-            return Ok(());
-        };
-        let sync_shared = plan.sync_shared;
-        if let Err(err) = plan.execute(fd) {
-            plan.restore(&mut write_unpoison(&self.img.inner));
-            return Err(err);
-        }
-        self.img.data_io.writebehind.clear_if_unchanged(generation);
-        if sync_shared {
-            // Drop the read guard before taking the write lock on error.
-            let result = read_unpoison(&self.img.inner).fdatasync_shared();
-            if let Err(err) = result {
-                write_unpoison(&self.img.inner).shared_data_dirty = true;
-                return Err(err);
-            }
-        }
-        Ok(())
+        flush_image_entry_barrier(&self.img)
     }
 
     pub fn write_zeroes(

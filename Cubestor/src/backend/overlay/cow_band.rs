@@ -58,7 +58,7 @@ pub const COW_GC_HIGH_FREE_BANDS: usize = 16;
 /// Maximum dead bands batched into a single `fdatasync` + `punch_hole` flush.
 pub const COW_GC_ZERO_BATCH: usize = 8;
 /// Number of victim bands cached per `local_map` scan.
-pub const COW_GC_TOPK_CACHE: usize = 4;
+pub const COW_GC_TOPK_CACHE: usize = 8;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,14 +398,24 @@ impl CowBandTracker {
         &mut self,
         chunk_filter: Option<usize>,
     ) -> Option<(usize, Vec<(u64, u32)>)> {
-        if let Some(target_chunk) = chunk_filter {
-            let pos = self
-                .cached_victims
-                .iter()
-                .position(|&(band_idx, _)| self.split_band(band_idx).0 == target_chunk)?;
-            self.cached_victims.remove(pos)
-        } else {
-            self.cached_victims.pop_front()
+        loop {
+            let entry = if let Some(target_chunk) = chunk_filter {
+                let pos = self
+                    .cached_victims
+                    .iter()
+                    .position(|&(band_idx, _)| self.split_band(band_idx).0 == target_chunk)?;
+                self.cached_victims.remove(pos)?
+            } else {
+                self.cached_victims.pop_front()?
+            };
+            let idx = entry.0;
+            if self.share_state[idx] == BandShareState::Shared as u8
+                && !self.gc_in_progress[idx]
+                && !self.in_zero_queue[idx]
+                && self.live_count[idx] > 0
+            {
+                return Some(entry);
+            }
         }
     }
 
@@ -433,19 +443,28 @@ impl CowBandTracker {
     /// `punch_hole` or free private bands dropped below low watermark while
     /// eligible shared victims exist).
     pub fn needs_bg_gc(&self, chunk_filter: Option<usize>) -> bool {
+        self.needs_bg_gc_below(chunk_filter, self.low_free_watermark())
+    }
+
+    /// Hysteresis continuation check: once background GC is awake, keep
+    /// reclaiming until free private bands reach `high_free_watermark()`.
+    pub fn needs_bg_gc_to_high(&self, chunk_filter: Option<usize>) -> bool {
+        self.needs_bg_gc_below(chunk_filter, self.high_free_watermark())
+    }
+
+    fn needs_bg_gc_below(&self, chunk_filter: Option<usize>, target_free: usize) -> bool {
         if !self.zero_queue.is_empty() {
             return true;
         }
         if !self.has_potential_shared || !self.live_initialized {
             return false;
         }
-        let low = self.low_free_watermark();
         let chunks = match chunk_filter {
             Some(c) => c..c + 1,
             None => 0..(self.chunk_count as usize),
         };
         for c in chunks {
-            if self.free_private_bands_in_chunk(c) < low
+            if self.free_private_bands_in_chunk(c) < target_free
                 && !self
                     .pick_gc_victims(Some(c), COW_GC_MAX_OCCUPANCY_PCT, 1)
                     .is_empty()
@@ -537,6 +556,51 @@ impl CowBandTracker {
             }
         }
         out
+    }
+
+    /// Mark a band as `Private` after lossless in-place
+    /// `fallocate(FALLOC_FL_UNSHARE_RANGE)` (used to bootstrap GC when zero
+    /// private bands exist on a fragmented/legacy clone). Preserves existing
+    /// `live_count[band_idx]`.
+    pub fn on_band_unshared(&mut self, band_idx: usize) {
+        self.share_state[band_idx] = BandShareState::Private as u8;
+        self.gc_in_progress[band_idx] = false;
+        self.in_zero_queue[band_idx] = false;
+        self.cached_victims.retain(|&(b, _)| b != band_idx);
+        self.refresh_has_potential_shared();
+    }
+
+    /// Count total free allocatable blocks across all `Private` bands in `chunk`.
+    pub fn free_private_blocks_in_chunk(&self, chunk: usize) -> usize {
+        if !self.live_initialized {
+            return (self.chunk_blocks as usize) / 2;
+        }
+        let base = chunk * self.bands_per_chunk;
+        (0..self.bands_per_chunk)
+            .filter_map(|b| {
+                let idx = base + b;
+                if self.is_band_allocatable(idx) {
+                    let cap = self.band_capacity_blocks(idx);
+                    Some(cap.saturating_sub(u32::from(self.live_count[idx])) as usize)
+                } else {
+                    None
+                }
+            })
+            .sum()
+    }
+
+    /// Peek the chunk and surviving-page count of the next still-eligible
+    /// cached victim (if any).
+    #[inline]
+    pub fn peek_cached_victim_info(&self, chunk_filter: Option<usize>) -> Option<(usize, usize)> {
+        let entry = self.cached_victims.iter().find(|&&(band_idx, _)| {
+            chunk_filter.is_none_or(|c| self.split_band(band_idx).0 == c)
+                && self.share_state[band_idx] == BandShareState::Shared as u8
+                && !self.gc_in_progress[band_idx]
+                && !self.in_zero_queue[band_idx]
+                && self.live_count[band_idx] > 0
+        })?;
+        Some((self.split_band(entry.0).0, entry.1.len()))
     }
 
     /// Mark a band reclaimed after `fdatasync` + `punch_hole(2 MiB)` +

@@ -794,3 +794,216 @@ fn local_cow_remap_xfs_benchmark() {
     run_bench(false, "baseline");
     run_bench(true, "cow_oop");
 }
+
+#[test]
+fn local_cow_remap_bootstraps_zero_private_band_legacy_clone() {
+    let root = ScratchDir::new("legacy-bootstrap");
+    if !supports_reflink(root.path()) {
+        eprintln!(
+            "skipping legacy bootstrap test: {} does not support FICLONE",
+            root.path().display()
+        );
+        return;
+    }
+
+    let dir = root.path();
+    // 16 MiB = 8 x 2 MiB bands (4096 blocks total).
+    let vol_bytes = 16 * 1024 * 1024u64;
+    let total_pages = (vol_bytes as usize) / BLOCK_SIZE;
+    let band_pages = 512usize;
+    let num_bands = total_pages / band_pages;
+    local::create(dir, "legacy", vol_bytes, 0, BLOCK_SIZE as u32).unwrap();
+
+    // Populate ALL 8 bands with `local-cow-remap = false`.
+    let mut parent_model = vec![[0u8; BLOCK_SIZE]; total_pages];
+    {
+        let backend = LocalBackend::open(dir, false).unwrap();
+        let sess = backend.open("legacy", false).unwrap();
+        for p in 0..total_pages {
+            let data = pattern_page(7, p as u64);
+            sess.pwrite(&data, (p * BLOCK_SIZE) as u64, IoFlags::default())
+                .unwrap();
+            parent_model[p] = data;
+        }
+        sess.flush().unwrap();
+    }
+    local::clone(dir, "legacy", "child", 0, false).unwrap();
+
+    let before = observe::local_cow_metrics_snapshot();
+    let mut child_model = parent_model.clone();
+    {
+        let backend = LocalBackend::open(dir, false).unwrap();
+        backend.set_local_cow_remap(true);
+        let sess = backend.open("child", false).unwrap();
+        // Child starts as a 100%-occupied legacy clone with ZERO Private bands.
+        // Discard 50% across all 8 bands (interleaved) -> triggers single-band
+        // UNSHARE bootstrap + active GC migration & 2 MiB hole punch, then
+        // overwrite 1024 live odd pages with ZERO circuit-breaker hits!
+        for off in (0..band_pages).step_by(2) {
+            for band in 0..num_bands {
+                let p = band * band_pages + off;
+                sess.write_zeroes(
+                    (p * BLOCK_SIZE) as u64,
+                    BLOCK_SIZE as u32,
+                    IoFlags::default(),
+                )
+                .unwrap();
+                child_model[p] = [0u8; BLOCK_SIZE];
+            }
+        }
+        for i in 0..1024usize {
+            let p = ((i * 2 + 1) % total_pages) | 1;
+            let data = pattern_page(99, p as u64);
+            sess.pwrite(&data, (p * BLOCK_SIZE) as u64, IoFlags::default())
+                .unwrap();
+            child_model[p] = data;
+        }
+        sess.flush().unwrap();
+    }
+    let after = observe::local_cow_metrics_snapshot();
+    eprintln!(
+        "legacy 0-private-band bootstrap: oop_remaps={}, bands_reclaimed={}, migrated={}, breaker_hits={}",
+        after.0 - before.0,
+        after.1 - before.1,
+        after.3 - before.3,
+        after.4 - before.4,
+    );
+    assert!(
+        after.0 > before.0 || after.1 > before.1,
+        "expected bootstrap + GC activity on 0-private-band clone"
+    );
+    assert_eq!(
+        after.4 - before.4,
+        0,
+        "expected 0 circuit-breaker hits on 50%-live volume after UNSHARE bootstrap"
+    );
+
+    assert_file_check_clean(&dir.join("child"));
+    let backend = LocalBackend::open(dir, false).unwrap();
+    let child_ro = backend.open("child", true).unwrap();
+    let parent_ro = backend.open("legacy", true).unwrap();
+    let mut got = vec![0u8; BLOCK_SIZE];
+    for p in 0..total_pages {
+        child_ro
+            .pread(&mut got, (p * BLOCK_SIZE) as u64, IoFlags::default())
+            .unwrap();
+        assert_eq!(got.as_slice(), &child_model[p], "child mismatch page {p}");
+        parent_ro
+            .pread(&mut got, (p * BLOCK_SIZE) as u64, IoFlags::default())
+            .unwrap();
+        assert_eq!(got.as_slice(), &parent_model[p], "parent mismatch page {p}");
+    }
+}
+
+#[test]
+#[ignore]
+fn local_cow_remap_xfs_200_rounds_steady_state() {
+    use std::time::Instant;
+
+    let root = ScratchDir::new("bench200");
+    if !supports_reflink(root.path()) {
+        eprintln!(
+            "skipping 200-round benchmark: {} does not support FICLONE",
+            root.path().display()
+        );
+        return;
+    }
+
+    let run_case = |cow_remap: bool, subdir: &str| {
+        let dir = root.path().join(subdir);
+        fs::create_dir_all(&dir).unwrap();
+        // 128 MiB volume (64 x 2 MiB bands), 64 MiB working set (50% full),
+        // 16 MiB random 4 KiB overwrites per round -> wraps physical space
+        // ~50 full times across 200 consecutive FICLONE generations!
+        let vol_bytes = 128 * 1024 * 1024u64;
+        let init_pages = 16384usize; // 64 MiB
+        let writes_per_round = 4096usize; // 16 MiB / round
+        let rounds = 200u32;
+
+        local::create(&dir, "v0", vol_bytes, 0, BLOCK_SIZE as u32).unwrap();
+        {
+            let backend = LocalBackend::open(&dir, false).unwrap();
+            backend.set_local_cow_remap(cow_remap);
+            let sess = backend.open("v0", false).unwrap();
+            let chunk = vec![0xA5u8; 256 * 1024];
+            for off in (0..(init_pages * BLOCK_SIZE) as u64).step_by(chunk.len()) {
+                sess.pwrite(&chunk, off, IoFlags::default()).unwrap();
+            }
+            sess.flush().unwrap();
+        }
+
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        let page_buf = vec![0x5Au8; BLOCK_SIZE];
+        let mut total_clone_ms = 0.0f64;
+        let mut total_write_ms = 0.0f64;
+        let run_start_metrics = observe::local_cow_metrics_snapshot();
+        for r in 1..=rounds {
+            let parent = format!("v{}", r - 1);
+            let child = format!("v{r}");
+            let before = observe::local_cow_metrics_snapshot();
+            let t_clone = Instant::now();
+            local::clone(&dir, &parent, &child, 0, false).unwrap();
+            let clone_ms = t_clone.elapsed().as_secs_f64() * 1000.0;
+            total_clone_ms += clone_ms;
+
+            let backend = LocalBackend::open(&dir, false).unwrap();
+            backend.set_local_cow_remap(cow_remap);
+            let sess = backend.open(&child, false).unwrap();
+            let t_write = Instant::now();
+            for _ in 0..writes_per_round {
+                let p = (next_rand(&mut rng) as usize) % init_pages;
+                sess.pwrite(&page_buf, (p * BLOCK_SIZE) as u64, IoFlags::default())
+                    .unwrap();
+            }
+            sess.flush().unwrap();
+            let write_ms = t_write.elapsed().as_secs_f64() * 1000.0;
+            total_write_ms += write_ms;
+            drop(sess);
+            drop(backend);
+
+            if r > 6 {
+                let _ = fs::remove_file(dir.join(format!("v{}", r - 6)));
+            }
+
+            if matches!(r, 1 | 5 | 10 | 25 | 50 | 100 | 150 | 200) {
+                let after = observe::local_cow_metrics_snapshot();
+                let ext = count_extents(&dir.join(&child));
+                eprintln!(
+                    "[{subdir:8}] round={r:3} | extents={ext:6} | clone={clone_ms:6.2}ms | write={write_ms:6.1}ms | oop={} reclaimed={} migrated={} breaker={}",
+                    after.0 - before.0,
+                    after.1 - before.1,
+                    after.3 - before.3,
+                    after.4 - before.4,
+                );
+            }
+            if r == 100 {
+                let mid = observe::local_cow_metrics_snapshot();
+                eprintln!(
+                    "[{subdir:8}] 100-ROUND SUMMARY | avg_clone={:.2}ms | avg_write={:.1}ms | total_clone={:.1}s | total_write={:.1}s | total_reclaimed={} total_migrated={} total_breaker={}",
+                    total_clone_ms / 100.0,
+                    total_write_ms / 100.0,
+                    total_clone_ms / 1000.0,
+                    total_write_ms / 1000.0,
+                    mid.1 - run_start_metrics.1,
+                    mid.3 - run_start_metrics.3,
+                    mid.4 - run_start_metrics.4,
+                );
+            }
+        }
+        assert_file_check_clean(&dir.join("v200"));
+        let end_metrics = observe::local_cow_metrics_snapshot();
+        eprintln!(
+            "[{subdir:8}] 200-ROUND SUMMARY | avg_clone={:.2}ms | avg_write={:.1}ms | total_clone={:.1}s | total_write={:.1}s | total_reclaimed={} total_migrated={} total_breaker={} | check_v200=clean",
+            total_clone_ms / (rounds as f64),
+            total_write_ms / (rounds as f64),
+            total_clone_ms / 1000.0,
+            total_write_ms / 1000.0,
+            end_metrics.1 - run_start_metrics.1,
+            end_metrics.3 - run_start_metrics.3,
+            end_metrics.4 - run_start_metrics.4,
+        );
+    };
+
+    run_case(false, "baseline");
+    run_case(true, "cow_oop");
+}
