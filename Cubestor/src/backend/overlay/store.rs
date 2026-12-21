@@ -3857,6 +3857,9 @@ pub struct CubestorState {
     /// Sliding `fallocate(FALLOC_FL_KEEP_SIZE)` window in bytes for sequential
     /// local block allocation (`0` disables preallocation).
     pub local_prealloc_window_bytes: AtomicU64,
+    /// Enable zero-format-change out-of-place 2 MiB band remapping and GC for
+    /// reflink-shared local extents on XFS/Btrfs (`FS_IOC_FIEMAP`).
+    pub local_cow_remap: AtomicBool,
     /// Bytes available on `local_dir`, sampled by the daemon main thread.
     /// `u64::MAX` means the sample is not available yet.
     local_available: AtomicU64,
@@ -3929,6 +3932,7 @@ impl CubestorState {
             local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
             writebehind_pool: Mutex::new(writebehind::Pool::new(Default::default())),
             local_prealloc_window_bytes: AtomicU64::new(DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES),
+            local_cow_remap: AtomicBool::new(false),
             local_available: AtomicU64::new(u64::MAX),
             volume_limits: RwLimit::unlimited(),
             storage: Arc::new(StorageRateLimit::unlimited()),
@@ -4051,6 +4055,14 @@ impl CubestorState {
         self.local_prealloc_window_bytes.load(Ordering::Acquire)
     }
 
+    pub fn set_local_cow_remap(&self, enabled: bool) {
+        self.local_cow_remap.store(enabled, Ordering::Release);
+    }
+
+    pub fn local_cow_remap(&self) -> bool {
+        self.local_cow_remap.load(Ordering::Acquire)
+    }
+
     /// Update the process-wide memory cap for cached shared-layer metadata pages.
     pub fn set_shared_meta_cache_bytes(&self, max_bytes: usize) {
         self.shared_meta_cache.set_max_bytes(max_bytes);
@@ -4111,6 +4123,7 @@ impl CubestorState {
             local_cache_policy: AtomicU8::new(LocalCachePolicy::WriteBack as u8),
             writebehind_pool: Mutex::new(writebehind::Pool::new(Default::default())),
             local_prealloc_window_bytes: AtomicU64::new(DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES),
+            local_cow_remap: AtomicBool::new(false),
             local_available: AtomicU64::new(u64::MAX),
             volume_limits: RwLimit::unlimited(),
             storage: Arc::new(StorageRateLimit::unlimited()),

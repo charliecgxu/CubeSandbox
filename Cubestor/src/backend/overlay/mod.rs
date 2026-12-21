@@ -15,6 +15,7 @@
 
 //! Overlay backend: local files stacked on shared baselines.
 
+pub mod cow_band;
 pub mod format;
 pub mod reclaim;
 pub mod shared;
@@ -62,6 +63,10 @@ impl OverlayBackend {
 
     pub fn set_local_prealloc_window_bytes(&self, window_bytes: u64) {
         self.state.set_local_prealloc_window_bytes(window_bytes);
+    }
+
+    pub fn set_local_cow_remap(&self, enabled: bool) {
+        self.state.set_local_cow_remap(enabled);
     }
 
     pub fn set_local_cache_policy(&self, policy: LocalCachePolicy) {

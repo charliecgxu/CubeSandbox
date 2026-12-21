@@ -128,6 +128,9 @@ pub enum BackendConfig {
         /// Default policy for newly prepared sparse local overlay images:
         /// decouple local physical block numbers and `alloc_bitmap` from shared.
         local_block_remap: bool,
+        /// Zero-format-change out-of-place 2 MiB band remapping for reflink-shared
+        /// local extents on XFS/Btrfs (`FS_IOC_FIEMAP`). Default `false`.
+        local_cow_remap: bool,
         local_ratelimit: RateSpec,
         shared_ratelimit: RateSpec,
         reclaim: crate::backend::overlay::reclaim::ReclaimSettings,
@@ -138,6 +141,7 @@ pub enum BackendConfig {
         local_prealloc_window_bytes: u64,
         local_cache_policy: LocalCachePolicy,
         writebehind: WriteBehindConfig,
+        local_cow_remap: bool,
         local_ratelimit: RateSpec,
     },
 }
@@ -218,6 +222,7 @@ const OVERLAY_KEYS: &[&str] = &[
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
     "local-block-remap",
+    "local-cow-remap",
     "reclaim",
     "reclaim-low",
     "reclaim-high",
@@ -239,6 +244,7 @@ const FILE_KEYS: &[&str] = &[
     "local-cache-policy",
     "local-cache-writebehind-threads-max",
     "local-cache-writebehind-threshold",
+    "local-cow-remap",
     "local-read-iops",
     "local-read-bandwidth",
     "local-write-iops",
@@ -622,7 +628,7 @@ fn apply_flag(
             let v = take_val(args, i, inline, &format!("--{name}"))?;
             insert(sections, "backend", name, v, "command line")?;
         }
-        "local-block-remap" => {
+        "local-block-remap" | "local-cow-remap" => {
             let v = match inline {
                 Some(v) => v,
                 None => match args.get(*i + 1) {
@@ -938,6 +944,10 @@ fn assemble(
                 Some(v) => parse_bool(v)?,
                 None => true,
             };
+            let local_cow_remap = match sections.backend.get("local-cow-remap") {
+                Some(v) => parse_bool(v)?,
+                None => false,
+            };
             let reclaim = parse_reclaim_settings(&sections.backend)?;
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             let shared_ratelimit = parse_rw_limit(&sections.backend, "shared")?;
@@ -957,6 +967,7 @@ fn assemble(
                 local_cache_policy,
                 writebehind,
                 local_block_remap,
+                local_cow_remap,
                 local_ratelimit,
                 shared_ratelimit,
                 reclaim,
@@ -1001,6 +1012,10 @@ fn assemble(
                 None => DEFAULT_LOCAL_PREALLOC_WINDOW_BYTES,
             };
             let (local_cache_policy, writebehind) = parse_local_cache(&sections.backend)?;
+            let local_cow_remap = match sections.backend.get("local-cow-remap") {
+                Some(v) => parse_bool(v)?,
+                None => false,
+            };
             let local_ratelimit = parse_rw_limit(&sections.backend, "local")?;
             BackendConfig::Local {
                 dir: PathBuf::from(dir),
@@ -1008,6 +1023,7 @@ fn assemble(
                 local_prealloc_window_bytes,
                 local_cache_policy,
                 writebehind,
+                local_cow_remap,
                 local_ratelimit,
             }
         }
@@ -1358,6 +1374,7 @@ pub fn build_backend_with_verify(
             local_cache_policy,
             writebehind,
             local_block_remap: _,
+            local_cow_remap,
             local_ratelimit,
             shared_ratelimit,
             reclaim,
@@ -1412,6 +1429,7 @@ pub fn build_backend_with_verify(
             };
             backend.set_shared_meta_cache_bytes(*shared_meta_cache_bytes);
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
+            backend.set_local_cow_remap(*local_cow_remap);
             backend.configure_local_cache(*local_cache_policy, *writebehind)?;
             backend.set_verify_policy(verify_policy);
             Ok(std::sync::Arc::new(backend))
@@ -1422,6 +1440,7 @@ pub fn build_backend_with_verify(
             local_prealloc_window_bytes,
             local_cache_policy,
             writebehind,
+            local_cow_remap,
             local_ratelimit,
         } => {
             let backend = crate::backend::local::LocalBackend::open_with_limits(
@@ -1431,6 +1450,7 @@ pub fn build_backend_with_verify(
                 local_ratelimit.to_limit(),
             )?;
             backend.set_local_prealloc_window_bytes(*local_prealloc_window_bytes);
+            backend.set_local_cow_remap(*local_cow_remap);
             backend.configure_local_cache(*local_cache_policy, *writebehind)?;
             backend.set_verify_policy(verify_policy);
             Ok(std::sync::Arc::new(backend))
@@ -2316,5 +2336,73 @@ sync-bandwidth = 100M
         let err = super::load_with_errno(&args).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert_eq!(err.errno, libc::EINVAL, "{err}");
+    }
+
+    #[test]
+    fn local_cow_remap_config_and_cli_parsing() {
+        let overlay_flag = |args: &[String]| match super::load(args).unwrap().0.backend {
+            super::BackendConfig::Overlay {
+                local_cow_remap, ..
+            } => local_cow_remap,
+            other => panic!("expected overlay backend, got {other:?}"),
+        };
+        let local_flag = |args: &[String]| match super::load(args).unwrap().0.backend {
+            super::BackendConfig::Local {
+                local_cow_remap, ..
+            } => local_cow_remap,
+            other => panic!("expected local backend, got {other:?}"),
+        };
+
+        // Default is false on both overlay and local backends.
+        assert!(!overlay_flag(&[
+            "cubestord".into(),
+            "--local-dir=/tmp/local".into(),
+            "--shared-dir=/tmp/shared".into(),
+        ]));
+        assert!(!local_flag(&[
+            "cubestord".into(),
+            "--backend=local".into(),
+            "--dir=/tmp/local".into(),
+        ]));
+
+        // Bare `--local-cow-remap` and explicit `=true` / `=false`.
+        assert!(overlay_flag(&[
+            "cubestord".into(),
+            "--local-dir=/tmp/local".into(),
+            "--shared-dir=/tmp/shared".into(),
+            "--local-cow-remap".into(),
+        ]));
+        assert!(local_flag(&[
+            "cubestord".into(),
+            "--backend=local".into(),
+            "--dir=/tmp/local".into(),
+            "--local-cow-remap=true".into(),
+        ]));
+        assert!(!local_flag(&[
+            "cubestord".into(),
+            "--backend=local".into(),
+            "--dir=/tmp/local".into(),
+            "--local-cow-remap=false".into(),
+        ]));
+
+        // Config file `[backend] local-cow-remap = true`, overridden by CLI `=false`.
+        let path = std::env::temp_dir().join(format!(
+            "cubestor-local-cow-remap-{}.conf",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "[backend]\ntype = overlay\nlocal-dir = /tmp/local\nshared-dir = /tmp/shared\nlocal-cow-remap = true\n",
+        )
+        .unwrap();
+        let mut args = vec![
+            "cubestord".into(),
+            "--config".into(),
+            path.display().to_string(),
+        ];
+        assert!(overlay_flag(&args));
+        args.push("--local-cow-remap=false".into());
+        assert!(!overlay_flag(&args));
+        let _ = std::fs::remove_file(path);
     }
 }

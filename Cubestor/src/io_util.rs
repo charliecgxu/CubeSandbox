@@ -1007,6 +1007,7 @@ pub fn next_file_extent(
 
 /// Linux `FS_IOC_FIEMAP` (`_IOWR('f', 11, struct fiemap)` where `sizeof(struct fiemap) == 32`).
 const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
+const FIEMAP_EXTENT_LAST: u32 = 0x0001;
 const FIEMAP_EXTENT_UNWRITTEN: u32 = 0x0800;
 const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
 
@@ -1151,6 +1152,138 @@ pub fn probe_range_extents(fd: RawFd, offset: u64, len: u64) -> RangeExtents {
 /// extents.
 pub fn range_is_private_written(fd: RawFd, offset: u64, len: u64) -> bool {
     probe_range_extents(fd, offset, len).is_private_written()
+}
+
+/// Bounded `FS_IOC_FIEMAP` scan result for identifying reflink-shared extents
+/// without blocking volume open on heavily fragmented legacy files.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SharedExtentScan {
+    /// `true` if the underlying filesystem handled `FS_IOC_FIEMAP`.
+    pub supported: bool,
+    /// `true` if the scan reached the end of the file (`FIEMAP_EXTENT_LAST` or EOF).
+    pub complete: bool,
+    /// Exclusive byte offset up to which `shared_ranges` is authoritative when
+    /// `complete == false`.
+    pub scanned_until: u64,
+    /// Coalesced `[start, end)` byte ranges carrying `FIEMAP_EXTENT_SHARED`.
+    pub shared_ranges: Vec<(u64, u64)>,
+    /// Total extents inspected across the bounded scan.
+    pub total_extents: usize,
+}
+
+#[repr(C)]
+struct FiemapHeader {
+    fm_start: u64,
+    fm_length: u64,
+    fm_flags: u32,
+    fm_mapped_extents: u32,
+    fm_extent_count: u32,
+    fm_reserved: u32,
+}
+
+/// Scan up to `max_extents` file extents starting at `start_offset` via
+/// `FS_IOC_FIEMAP` (without `FIEMAP_FLAG_SYNC`) and return coalesced byte
+/// ranges carrying `FIEMAP_EXTENT_SHARED`.
+pub fn scan_shared_extents_bounded(
+    fd: RawFd,
+    start_offset: u64,
+    max_extents: usize,
+) -> SharedExtentScan {
+    let mut out = SharedExtentScan {
+        supported: false,
+        complete: false,
+        scanned_until: start_offset,
+        shared_ranges: Vec::new(),
+        total_extents: 0,
+    };
+    if max_extents == 0 {
+        return out;
+    }
+    let batch_cap = max_extents.min(512);
+    let hdr_size = std::mem::size_of::<FiemapHeader>();
+    let ext_size = std::mem::size_of::<FiemapExtent>();
+    debug_assert_eq!(hdr_size, 32);
+    debug_assert_eq!(ext_size, 56);
+    // Align backing storage to u64 for both `FiemapHeader` and `FiemapExtent`.
+    let total_bytes = hdr_size + batch_cap * ext_size;
+    let mut words = vec![0u64; total_bytes.div_ceil(8)];
+    let mut cursor = start_offset;
+    let limit = i64::MAX as u64;
+
+    while out.total_extents < max_extents && cursor < limit {
+        let want = (max_extents - out.total_extents).min(batch_cap) as u32;
+        let ptr = words.as_mut_ptr() as *mut u8;
+        // SAFETY: `words` is 8-byte aligned and large enough for `FiemapHeader`
+        // followed by `want` `FiemapExtent` entries.
+        unsafe {
+            std::ptr::write(
+                ptr as *mut FiemapHeader,
+                FiemapHeader {
+                    fm_start: cursor,
+                    fm_length: limit - cursor,
+                    fm_flags: 0,
+                    fm_mapped_extents: 0,
+                    fm_extent_count: want,
+                    fm_reserved: 0,
+                },
+            );
+        }
+        let rc = loop {
+            // SAFETY: `ptr` points to a valid `struct fiemap` buffer sized for `want` extents.
+            let rc = unsafe { libc::ioctl(fd, FS_IOC_FIEMAP as _, ptr) };
+            if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break rc;
+        };
+        if rc != 0 {
+            return out;
+        }
+        out.supported = true;
+        // SAFETY: `ioctl` succeeded and populated `FiemapHeader` and `mapped` extents.
+        let mapped = unsafe { (*(ptr as *const FiemapHeader)).fm_mapped_extents as usize }
+            .min(want as usize);
+        if mapped == 0 {
+            out.complete = true;
+            out.scanned_until = limit;
+            return out;
+        }
+        // SAFETY: `mapped <= want <= batch_cap`, within `words` allocation.
+        let extents =
+            unsafe { std::slice::from_raw_parts(ptr.add(hdr_size) as *const FiemapExtent, mapped) };
+        let mut advanced = false;
+        let mut saw_last = false;
+        for ext in extents {
+            out.total_extents += 1;
+            let ext_end = ext.fe_logical.saturating_add(ext.fe_length);
+            if (ext.fe_flags & FIEMAP_EXTENT_SHARED) != 0 && ext.fe_length > 0 {
+                if let Some(prev) = out.shared_ranges.last_mut() {
+                    if ext.fe_logical <= prev.1 {
+                        prev.1 = prev.1.max(ext_end);
+                    } else {
+                        out.shared_ranges.push((ext.fe_logical, ext_end));
+                    }
+                } else {
+                    out.shared_ranges.push((ext.fe_logical, ext_end));
+                }
+            }
+            if ext_end > cursor {
+                cursor = ext_end;
+                advanced = true;
+            }
+            if (ext.fe_flags & FIEMAP_EXTENT_LAST) != 0 {
+                saw_last = true;
+                break;
+            }
+        }
+        out.scanned_until = cursor;
+        if saw_last || !advanced {
+            out.complete = true;
+            out.scanned_until = limit;
+            return out;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

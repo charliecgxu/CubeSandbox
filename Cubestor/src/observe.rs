@@ -284,6 +284,11 @@ struct Metrics {
     backend: Family,
     backend_opens: AtomicU64,
     backend_open_errors: AtomicU64,
+    local_cow_oop_remaps: AtomicU64,
+    local_cow_gc_bands_reclaimed: AtomicU64,
+    local_cow_gc_zero_reclaimed: AtomicU64,
+    local_cow_gc_blocks_migrated: AtomicU64,
+    local_cow_gc_circuit_breaker_hits: AtomicU64,
 }
 
 static METRICS: Metrics = Metrics {
@@ -294,6 +299,11 @@ static METRICS: Metrics = Metrics {
     backend: Family::new(),
     backend_opens: AtomicU64::new(0),
     backend_open_errors: AtomicU64::new(0),
+    local_cow_oop_remaps: AtomicU64::new(0),
+    local_cow_gc_bands_reclaimed: AtomicU64::new(0),
+    local_cow_gc_zero_reclaimed: AtomicU64::new(0),
+    local_cow_gc_blocks_migrated: AtomicU64::new(0),
+    local_cow_gc_circuit_breaker_hits: AtomicU64::new(0),
 };
 
 fn bucket(elapsed: Duration) -> usize {
@@ -626,6 +636,46 @@ pub fn volume_open_failed(export: &str, err: &crate::core::Error) {
     ));
 }
 
+pub fn local_cow_oop_remap(count: u64) {
+    METRICS
+        .local_cow_oop_remaps
+        .fetch_add(count, Ordering::Relaxed);
+}
+
+pub fn local_cow_gc_band_reclaimed(zero_migration: bool, migrated_blocks: u64) {
+    METRICS
+        .local_cow_gc_bands_reclaimed
+        .fetch_add(1, Ordering::Relaxed);
+    if zero_migration {
+        METRICS
+            .local_cow_gc_zero_reclaimed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if migrated_blocks > 0 {
+        METRICS
+            .local_cow_gc_blocks_migrated
+            .fetch_add(migrated_blocks, Ordering::Relaxed);
+    }
+}
+
+pub fn local_cow_gc_circuit_breaker_hit() {
+    METRICS
+        .local_cow_gc_circuit_breaker_hits
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn local_cow_metrics_snapshot() -> (u64, u64, u64, u64, u64) {
+    (
+        METRICS.local_cow_oop_remaps.load(Ordering::Relaxed),
+        METRICS.local_cow_gc_bands_reclaimed.load(Ordering::Relaxed),
+        METRICS.local_cow_gc_zero_reclaimed.load(Ordering::Relaxed),
+        METRICS.local_cow_gc_blocks_migrated.load(Ordering::Relaxed),
+        METRICS
+            .local_cow_gc_circuit_breaker_hits
+            .load(Ordering::Relaxed),
+    )
+}
+
 pub fn render() -> String {
     let mut out = String::with_capacity(2048);
     gauge(
@@ -725,6 +775,33 @@ pub fn render() -> String {
         &mut out,
         "cubestor_backend_open_errors_total",
         METRICS.backend_open_errors.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_local_cow_oop_remaps_total",
+        METRICS.local_cow_oop_remaps.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_local_cow_gc_bands_reclaimed_total",
+        METRICS.local_cow_gc_bands_reclaimed.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_local_cow_gc_zero_reclaimed_total",
+        METRICS.local_cow_gc_zero_reclaimed.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_local_cow_gc_blocks_migrated_total",
+        METRICS.local_cow_gc_blocks_migrated.load(Ordering::Relaxed),
+    );
+    counter(
+        &mut out,
+        "cubestor_local_cow_gc_circuit_breaker_hits_total",
+        METRICS
+            .local_cow_gc_circuit_breaker_hits
+            .load(Ordering::Relaxed),
     );
     out
 }

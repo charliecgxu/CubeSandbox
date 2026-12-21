@@ -93,6 +93,10 @@ impl LocalBackend {
         self.state.set_local_prealloc_window_bytes(window_bytes);
     }
 
+    pub fn set_local_cow_remap(&self, enabled: bool) {
+        self.state.set_local_cow_remap(enabled);
+    }
+
     pub fn set_local_cache_policy(&self, policy: LocalCachePolicy) {
         self.state.set_local_cache_policy(policy);
     }
