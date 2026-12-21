@@ -99,6 +99,11 @@ pub struct CowBandTracker {
     pub cached_victims: VecDeque<(usize, Vec<(u64, u32)>)>,
     /// Cached summary flag: `true` if any band is `Shared` or `UnknownUnprobed`.
     has_potential_shared: bool,
+    /// Per-chunk O(1) high-occupancy circuit-breaker latch: set when a chunk
+    /// has zero allocatable private blocks, zero dead bands, and zero `<= 80%`
+    /// GC victims, and automatically cleared whenever any private block frees
+    /// or any shared band drops to `<= 80%` live / finishes GC / unshares.
+    chunk_breaker_active: Vec<bool>,
     /// `true` if `FS_IOC_FIEMAP` was supported by the local filesystem.
     pub fiemap_supported: bool,
 }
@@ -216,6 +221,7 @@ impl CowBandTracker {
             zero_queue: VecDeque::new(),
             cached_victims: VecDeque::new(),
             has_potential_shared,
+            chunk_breaker_active: vec![false; chunk_count as usize],
             fiemap_supported: scan.supported,
         })
     }
@@ -309,6 +315,7 @@ impl CowBandTracker {
                     true
                 } else {
                     self.share_state[idx] = BandShareState::Private as u8;
+                    self.clear_chunk_breaker(chunk);
                     self.refresh_has_potential_shared();
                     false
                 }
@@ -343,6 +350,8 @@ impl CowBandTracker {
             self.share_state[band_idx] = BandShareState::Shared as u8;
         } else {
             self.share_state[band_idx] = BandShareState::Private as u8;
+            let chunk = self.split_band(band_idx).0;
+            self.clear_chunk_breaker(chunk);
             self.refresh_has_potential_shared();
         }
     }
@@ -464,6 +473,9 @@ impl CowBandTracker {
             None => 0..(self.chunk_count as usize),
         };
         for c in chunks {
+            if self.is_chunk_breaker_active(c) {
+                continue;
+            }
             if self.free_private_bands_in_chunk(c) < target_free
                 && !self
                     .pick_gc_victims(Some(c), COW_GC_MAX_OCCUPANCY_PCT, 1)
@@ -473,6 +485,28 @@ impl CowBandTracker {
             }
         }
         false
+    }
+
+    #[inline]
+    pub fn is_chunk_breaker_active(&self, chunk: usize) -> bool {
+        self.chunk_breaker_active
+            .get(chunk)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn set_chunk_breaker_active(&mut self, chunk: usize) {
+        if let Some(slot) = self.chunk_breaker_active.get_mut(chunk) {
+            *slot = true;
+        }
+    }
+
+    #[inline]
+    pub fn clear_chunk_breaker(&mut self, chunk: usize) {
+        if let Some(slot) = self.chunk_breaker_active.get_mut(chunk) {
+            *slot = false;
+        }
     }
 
     #[inline]
@@ -497,6 +531,7 @@ impl CowBandTracker {
         debug_assert_eq!(counts.len(), self.live_count.len());
         self.live_count = counts;
         self.live_initialized = true;
+        self.chunk_breaker_active.fill(false);
         for band_idx in 0..self.live_count.len() {
             if self.live_count[band_idx] == 0
                 && self.share_state[band_idx] == BandShareState::Shared as u8
@@ -528,6 +563,18 @@ impl CowBandTracker {
         }
         let idx = self.band_index(chunk, old_blk);
         self.live_count[idx] = self.live_count[idx].saturating_sub(1);
+        if self.is_chunk_breaker_active(chunk) {
+            if self.share_state[idx] == BandShareState::Private as u8 {
+                self.clear_chunk_breaker(chunk);
+            } else {
+                let cap = self.band_capacity_blocks(idx);
+                let max_live =
+                    ((u64::from(cap) * u64::from(COW_GC_MAX_OCCUPANCY_PCT)) / 100) as u16;
+                if self.live_count[idx] <= max_live {
+                    self.clear_chunk_breaker(chunk);
+                }
+            }
+        }
         if self.live_count[idx] == 0
             && self.share_state[idx] == BandShareState::Shared as u8
             && !self.gc_in_progress[idx]
@@ -567,6 +614,8 @@ impl CowBandTracker {
         self.gc_in_progress[band_idx] = false;
         self.in_zero_queue[band_idx] = false;
         self.cached_victims.retain(|&(b, _)| b != band_idx);
+        let chunk = self.split_band(band_idx).0;
+        self.clear_chunk_breaker(chunk);
         self.refresh_has_potential_shared();
     }
 
@@ -610,6 +659,8 @@ impl CowBandTracker {
         self.gc_in_progress[band_idx] = false;
         self.in_zero_queue[band_idx] = false;
         self.live_count[band_idx] = 0;
+        let chunk = self.split_band(band_idx).0;
+        self.clear_chunk_breaker(chunk);
         self.refresh_has_potential_shared();
     }
 
@@ -617,6 +668,8 @@ impl CowBandTracker {
     /// shutdown cancellation).
     pub fn cancel_band_gc(&mut self, band_idx: usize) {
         self.gc_in_progress[band_idx] = false;
+        let chunk = self.split_band(band_idx).0;
+        self.clear_chunk_breaker(chunk);
         if self.live_initialized
             && self.live_count[band_idx] == 0
             && self.share_state[band_idx] == BandShareState::Shared as u8
@@ -706,6 +759,8 @@ impl CowBandTracker {
         self.live_count.resize(new_total, 0);
         self.gc_in_progress.resize(new_total, false);
         self.in_zero_queue.resize(new_total, false);
+        self.chunk_breaker_active
+            .resize(new_chunk_count as usize, false);
     }
 
     fn refresh_has_potential_shared(&mut self) {
@@ -801,6 +856,35 @@ mod tests {
         tracker.on_band_reclaimed(2);
         assert!(tracker.is_block_allocatable(0, 9));
         assert_eq!(tracker.free_private_bands_in_chunk(0), 2);
+
+        // High-occupancy O(1) circuit-breaker latch + auto-invalidation.
+        tracker.force_mark_shared(0);
+        tracker.force_mark_shared(1);
+        tracker.force_mark_shared(2);
+        tracker.force_mark_shared(3);
+        tracker.finish_live_init(vec![4, 4, 4, 4]);
+        assert!(!tracker.is_chunk_breaker_active(0));
+        tracker.set_chunk_breaker_active(0);
+        assert!(tracker.is_chunk_breaker_active(0));
+        assert!(!tracker.needs_bg_gc(Some(0)));
+
+        // Unlinking 1 block in a 4-block shared band drops it to 75% (<= 80%),
+        // automatically clearing the circuit-breaker latch.
+        assert!(!tracker.on_block_unlinked(0, 1));
+        assert!(!tracker.is_chunk_breaker_active(0));
+
+        // Latch again and verify unshare / reclaim / cancel all clear it.
+        tracker.set_chunk_breaker_active(0);
+        tracker.on_band_unshared(1);
+        assert!(!tracker.is_chunk_breaker_active(0));
+
+        tracker.set_chunk_breaker_active(0);
+        tracker.on_band_reclaimed(2);
+        assert!(!tracker.is_chunk_breaker_active(0));
+
+        tracker.set_chunk_breaker_active(0);
+        tracker.cancel_band_gc(3);
+        assert!(!tracker.is_chunk_breaker_active(0));
 
         let _ = std::fs::remove_file(&path);
     }

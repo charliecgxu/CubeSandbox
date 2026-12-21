@@ -1520,6 +1520,18 @@ impl Image {
                 )));
             }
             self.ensure_cow_live_initialized()?;
+            // O(1) high-occupancy circuit-breaker fast path: when this chunk
+            // already latched with zero free private space, zero dead bands,
+            // and zero <= 80%-live GC victims, skip full bitmap/victim scans
+            // until a block unlink, band reclaim, or unshare clears the latch.
+            if self
+                .cow_bands
+                .as_ref()
+                .is_some_and(|t| t.is_chunk_breaker_active(chunk))
+            {
+                observe::local_cow_gc_circuit_breaker_hit();
+                return Ok((old_blk, false));
+            }
             match self.alloc_block(chunk) {
                 Ok(new_blk) => return Ok((new_blk, true)),
                 Err(err) if err.errno == libc::ENOSPC => {
@@ -1539,7 +1551,16 @@ impl Image {
                     }
                     // High-occupancy circuit breaker: no private space is
                     // available, so gracefully fall back to in-place overwrite
-                    // rather than returning ENOSPC on an overwrite.
+                    // rather than returning ENOSPC on an overwrite. Latch O(1)
+                    // fast path only when zero free private blocks remain (so a
+                    // transient concurrent in-flight claim never latches).
+                    if let Some(tracker) = &mut self.cow_bands {
+                        if tracker.free_private_blocks_in_chunk(chunk) == 0
+                            && tracker.zero_queue_len() == 0
+                        {
+                            tracker.set_chunk_breaker_active(chunk);
+                        }
+                    }
                     observe::local_cow_gc_circuit_breaker_hit();
                     return Ok((old_blk, false));
                 }
@@ -2639,6 +2660,9 @@ impl Image {
             let _ = self.touch_alloc(chunk, blk);
             if self.alloc_cursor[chunk] > 0 {
                 self.alloc_cursor[chunk] = self.alloc_cursor[chunk].min(blk - 1);
+            }
+            if let Some(tracker) = &mut self.cow_bands {
+                tracker.clear_chunk_breaker(chunk);
             }
         }
     }
@@ -6673,6 +6697,9 @@ impl ExportSession {
             let Ok((chunk, _)) = img.split_page(page) else {
                 return;
             };
+            if tracker.is_chunk_breaker_active(chunk) {
+                return;
+            }
             if tracker.free_private_bands_in_chunk(chunk) > 0 {
                 return;
             }
