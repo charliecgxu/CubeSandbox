@@ -316,14 +316,144 @@ impl CowBandTracker {
         }
     }
 
+    /// Returns `true` when `band_idx` is eligible for fresh allocation.
+    #[inline]
+    pub fn is_band_allocatable(&self, band_idx: usize) -> bool {
+        self.share_state[band_idx] == BandShareState::Private as u8
+            && !self.gc_in_progress[band_idx]
+            && !self.in_zero_queue[band_idx]
+    }
+
     /// Returns `true` when `blk` is eligible for fresh allocation (must be in a
     /// `Private` band that is neither undergoing GC nor awaiting hole punch).
     #[inline]
     pub fn is_block_allocatable(&self, chunk: usize, blk: u32) -> bool {
         let idx = self.band_index(chunk, blk);
-        self.share_state[idx] == BandShareState::Private as u8
-            && !self.gc_in_progress[idx]
-            && !self.in_zero_queue[idx]
+        self.is_band_allocatable(idx)
+    }
+
+    /// Lazily probe a single `UnknownUnprobed` band via `FS_IOC_FIEMAP`.
+    fn probe_band_if_unknown(&mut self, fd: RawFd, band_idx: usize) {
+        if self.share_state[band_idx] != BandShareState::UnknownUnprobed as u8 {
+            return;
+        }
+        let (off, len) = self.band_byte_range(band_idx);
+        let ext = probe_range_extents(fd, off, len);
+        if ext.has_shared {
+            self.share_state[band_idx] = BandShareState::Shared as u8;
+        } else {
+            self.share_state[band_idx] = BandShareState::Private as u8;
+            self.refresh_has_potential_shared();
+        }
+    }
+
+    /// Return the next allocatable 0-based bit sub-range `[sub_start, sub_end)`
+    /// within `[start_bit, limit_bit)` for `chunk`, lazily probing any
+    /// `UnknownUnprobed` bands encountered along the way.
+    pub fn next_allocatable_bit_range_mut(
+        &mut self,
+        fd: RawFd,
+        chunk: usize,
+        start_bit: u32,
+        limit_bit: u32,
+    ) -> Option<(u32, u32)> {
+        if start_bit >= limit_bit {
+            return None;
+        }
+        let base_band = chunk * self.bands_per_chunk;
+        let mut scan = start_bit;
+        while scan < limit_bit {
+            let b_in_chunk = (scan / self.band_blocks) as usize;
+            if b_in_chunk >= self.bands_per_chunk {
+                return None;
+            }
+            let band_idx = base_band + b_in_chunk;
+            self.probe_band_if_unknown(fd, band_idx);
+            let band_end =
+                ((b_in_chunk as u32 + 1).saturating_mul(self.band_blocks)).min(limit_bit);
+            if self.is_band_allocatable(band_idx) {
+                let sub_start = scan;
+                let mut sub_end = band_end;
+                while sub_end < limit_bit {
+                    let next_b = (sub_end / self.band_blocks) as usize;
+                    if next_b >= self.bands_per_chunk {
+                        break;
+                    }
+                    let next_idx = base_band + next_b;
+                    self.probe_band_if_unknown(fd, next_idx);
+                    if !self.is_band_allocatable(next_idx) {
+                        break;
+                    }
+                    sub_end = ((next_b as u32 + 1).saturating_mul(self.band_blocks)).min(limit_bit);
+                }
+                return Some((sub_start, sub_end));
+            }
+            scan = band_end;
+        }
+        None
+    }
+
+    #[inline]
+    pub fn pop_cached_victim(
+        &mut self,
+        chunk_filter: Option<usize>,
+    ) -> Option<(usize, Vec<(u64, u32)>)> {
+        if let Some(target_chunk) = chunk_filter {
+            let pos = self
+                .cached_victims
+                .iter()
+                .position(|&(band_idx, _)| self.split_band(band_idx).0 == target_chunk)?;
+            self.cached_victims.remove(pos)
+        } else {
+            self.cached_victims.pop_front()
+        }
+    }
+
+    #[inline]
+    pub fn push_cached_victim(&mut self, band_idx: usize, pages: Vec<(u64, u32)>) {
+        self.cached_victims.push_back((band_idx, pages));
+    }
+
+    #[inline]
+    pub fn clear_cached_victims(&mut self) {
+        self.cached_victims.clear();
+    }
+
+    #[inline]
+    pub fn low_free_watermark(&self) -> usize {
+        (self.bands_per_chunk / 4).clamp(1, COW_GC_LOW_FREE_BANDS)
+    }
+
+    #[inline]
+    pub fn high_free_watermark(&self) -> usize {
+        (self.bands_per_chunk / 2).clamp(self.low_free_watermark(), COW_GC_HIGH_FREE_BANDS)
+    }
+
+    /// True if background GC should wake up (either dead bands await
+    /// `punch_hole` or free private bands dropped below low watermark while
+    /// eligible shared victims exist).
+    pub fn needs_bg_gc(&self, chunk_filter: Option<usize>) -> bool {
+        if !self.zero_queue.is_empty() {
+            return true;
+        }
+        if !self.has_potential_shared || !self.live_initialized {
+            return false;
+        }
+        let low = self.low_free_watermark();
+        let chunks = match chunk_filter {
+            Some(c) => c..c + 1,
+            None => 0..(self.chunk_count as usize),
+        };
+        for c in chunks {
+            if self.free_private_bands_in_chunk(c) < low
+                && !self
+                    .pick_gc_victims(Some(c), COW_GC_MAX_OCCUPANCY_PCT, 1)
+                    .is_empty()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     #[inline]

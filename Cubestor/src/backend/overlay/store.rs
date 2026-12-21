@@ -22,11 +22,14 @@ use std::ffi::CStr;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use crate::core::{Error, Extent, IoFlags, Result, Session, SessionInfo};
 use crate::ratelimit::{RequestBudget, RwLimit, StorageRateLimit};
 
+use super::cow_band::{
+    CowBandTracker, COW_GC_MAX_OCCUPANCY_PCT, COW_GC_TOPK_CACHE, COW_GC_ZERO_BATCH,
+};
 use super::format::{
     alloc_page_count, alloc_page_for_block, bitmap_bytes, chunk_alloc_bitmap_begin,
     chunk_crc_begin, chunk_data_begin, chunk_delta_bitmap_begin, chunk_map_begin, chunk_meta_begin,
@@ -845,6 +848,9 @@ pub struct Image {
     /// Allocation-bitmap pages known to contain no free bit. Cleared when any
     /// bit in the page is cleared or the in-memory bitmap is wiped.
     alloc_page_full: Vec<u8>,
+    /// Optional 2 MiB band tracker for zero-format-change out-of-place CoW
+    /// remapping on reflinked local files (`[backend] local-cow-remap = true`).
+    cow_bands: Option<CowBandTracker>,
     /// Pages of `alloc` currently filled in memory.
     pub alloc_resident: Vec<u8>,
     /// Durable prefix length. Local pages `[0, alloc_loaded)` are authoritative.
@@ -1050,6 +1056,10 @@ impl Image {
         let alloc_base = self.chunk_alloc_offset(chunk);
         let mut end_blk = max_end_blk;
         for cand in (blk + 1)..=max_end_blk {
+            if !self.is_cow_band_allocatable(chunk, cand) {
+                end_blk = cand - 1;
+                break;
+            }
             let bit = alloc_base * 8 + (cand - 1) as usize;
             if (self.alloc[bit / 8] & (1u8 << (bit % 8))) != 0 {
                 end_blk = cand - 1;
@@ -1256,8 +1266,326 @@ impl Image {
     }
 
     #[inline]
-    fn can_overwrite_mapped(&self, ent: u32) -> bool {
-        cubestor_is_block(ent)
+    fn can_overwrite_mapped_fast(&self, chunk: usize, ent: u32) -> bool {
+        if !cubestor_is_block(ent) {
+            return false;
+        }
+        let Some(tracker) = &self.cow_bands else {
+            return true;
+        };
+        let blk = cubestor_block(ent);
+        if blk == 0 || blk > self.block_count {
+            return false;
+        }
+        matches!(tracker.is_block_shared_fast(chunk, blk), Some(false))
+    }
+
+    #[inline]
+    fn can_overwrite_mapped_mut(&mut self, chunk: usize, ent: u32) -> bool {
+        if !cubestor_is_block(ent) {
+            return false;
+        }
+        let blk = cubestor_block(ent);
+        if blk == 0 || blk > self.block_count {
+            return false;
+        }
+        let fd = self.local_fd.as_raw_fd();
+        let Some(tracker) = &mut self.cow_bands else {
+            return true;
+        };
+        !tracker.is_block_shared_or_probe(fd, chunk, blk)
+    }
+
+    #[inline]
+    fn is_cow_band_allocatable(&self, chunk: usize, blk: u32) -> bool {
+        if blk == 0 || blk > self.block_count {
+            return false;
+        }
+        self.cow_bands
+            .as_ref()
+            .is_none_or(|tracker| tracker.is_block_allocatable(chunk, blk))
+    }
+
+    fn init_cow_bands(&mut self) {
+        if !self.writable {
+            self.cow_bands = None;
+            return;
+        }
+        let chunk_data_offsets: Vec<u64> = (0..self.chunk_count as usize)
+            .map(|c| self.chunk_data_begin(c))
+            .collect();
+        self.cow_bands = CowBandTracker::open_from_fiemap(
+            self.local_fd.as_raw_fd(),
+            self.block_size,
+            self.chunk_blocks,
+            self.chunk_count,
+            chunk_data_offsets,
+        );
+    }
+
+    fn ensure_cow_live_initialized(&mut self) -> Result<()> {
+        let total_bands = match &self.cow_bands {
+            Some(tracker) if !tracker.live_initialized() => tracker.total_bands(),
+            _ => return Ok(()),
+        };
+        let mut counts = vec![0u16; total_bands];
+        let band_blocks = self.cow_bands.as_ref().unwrap().band_blocks;
+        let bands_per_chunk = self.cow_bands.as_ref().unwrap().bands_per_chunk;
+        let block_count = self.block_count;
+        for chunk in 0..self.chunk_count as usize {
+            let chunk_start_page = (chunk as u64) * u64::from(self.chunk_blocks);
+            let chunk_pages = (self.virtual_entries.saturating_sub(chunk_start_page))
+                .min(u64::from(self.nentries));
+            let base_band = chunk * bands_per_chunk;
+            for local in 0..chunk_pages {
+                let ent = self.local_map_get(chunk_start_page + local)?;
+                if cubestor_is_block(ent) {
+                    let blk = cubestor_block(ent);
+                    if blk >= 1 && blk <= block_count {
+                        let band_idx = base_band + ((blk - 1) / band_blocks) as usize;
+                        counts[band_idx] = counts[band_idx].saturating_add(1);
+                    }
+                }
+            }
+        }
+        if let Some(tracker) = &mut self.cow_bands {
+            tracker.finish_live_init(counts);
+        }
+        Ok(())
+    }
+
+    fn free_local_block_on_remap(&mut self, chunk: usize, old_blk: u32) -> Result<bool> {
+        if old_blk == 0 || old_blk > self.block_count {
+            return Ok(false);
+        }
+        self.ensure_alloc_blk(chunk, old_blk)?;
+        let bit = self.chunk_alloc_offset(chunk) * 8 + (old_blk - 1) as usize;
+        if bit / 8 < self.alloc.len() && (self.alloc[bit / 8] & (1u8 << (bit % 8))) != 0 {
+            self.alloc[bit / 8] &= !(1u8 << (bit % 8));
+            self.clear_alloc_page_full(chunk, old_blk);
+            self.note_alloc_change(chunk, old_blk)?;
+        }
+        let queued = self
+            .cow_bands
+            .as_mut()
+            .is_some_and(|tracker| tracker.on_block_unlinked(chunk, old_blk));
+        Ok(queued)
+    }
+
+    /// Synchronize `alloc_bitmap` and `cow_bands` when a `local_map` slot
+    /// changes from `prev_ent` to `new_ent`. Returns `(oop_remapped, band_emptied)`.
+    fn on_local_map_transition(
+        &mut self,
+        chunk: usize,
+        prev_ent: u32,
+        new_ent: u32,
+    ) -> Result<(bool, bool)> {
+        if self.cow_bands.is_none() {
+            return Ok((false, false));
+        }
+        let prev_blk = if cubestor_is_block(prev_ent) {
+            Some(cubestor_block(prev_ent))
+        } else {
+            None
+        };
+        let new_blk = if cubestor_is_block(new_ent) {
+            Some(cubestor_block(new_ent))
+        } else {
+            None
+        };
+        if prev_blk == new_blk {
+            return Ok((false, false));
+        }
+        if let Some(nb) = new_blk {
+            if let Some(tracker) = &mut self.cow_bands {
+                tracker.on_block_linked(chunk, nb);
+            }
+        }
+        if let Some(ob) = prev_blk {
+            let emptied = self.free_local_block_on_remap(chunk, ob)?;
+            return Ok((new_blk.is_some(), emptied));
+        }
+        Ok((false, false))
+    }
+
+    /// Flush dirty metadata/data (`fdatasync` crash barrier) and punch up to
+    /// `max_bands` dead (`live == 0`) shared bands, marking them `Private`.
+    fn reclaim_cow_zero_bands_locked(&mut self, max_bands: usize) -> Result<usize> {
+        let bands = match &mut self.cow_bands {
+            Some(tracker) => tracker.take_zero_bands(max_bands),
+            None => return Ok(0),
+        };
+        if bands.is_empty() {
+            return Ok(0);
+        }
+        // Crash-safety barrier: new mappings and data MUST be durable on disk
+        // before punching the old 2 MiB bands.
+        if let Err(err) = self.flush_locked() {
+            if let Some(tracker) = &mut self.cow_bands {
+                for &band_idx in &bands {
+                    tracker.cancel_band_gc(band_idx);
+                }
+            }
+            return Err(err);
+        }
+        let fd = self.local_fd.as_raw_fd();
+        let mut reclaimed = 0usize;
+        for band_idx in bands {
+            let (off, len, chunk, start_blk, end_blk) = {
+                let tracker = self.cow_bands.as_ref().unwrap();
+                let (off, len) = tracker.band_byte_range(band_idx);
+                let (chunk, start_blk, end_blk) = tracker.band_block_range(band_idx);
+                (off, len, chunk, start_blk, end_blk)
+            };
+            let _ = try_punch_hole(fd, off, len);
+            let first_page = alloc_page_for_block(start_blk, self.block_size);
+            let last_page = alloc_page_for_block(end_blk, self.block_size);
+            for local_page in first_page..=last_page {
+                page_bit_clear(
+                    &mut self.alloc_page_full,
+                    chunk * self.alloc_pages + local_page,
+                );
+            }
+            if chunk < self.prealloc_end.len() {
+                self.prealloc_end[chunk] =
+                    self.prealloc_end[chunk].min(start_blk.saturating_sub(1));
+            }
+            if let Some(tracker) = &mut self.cow_bands {
+                tracker.on_band_reclaimed(band_idx);
+            }
+            observe::local_cow_gc_band_reclaimed(true, 0);
+            reclaimed += 1;
+        }
+        Ok(reclaimed)
+    }
+
+    /// Claim a target physical block for writing `page` whose current
+    /// `local_map` entry is `ent`.
+    /// Returns `(target_blk, is_fresh_alloc)`.
+    fn claim_for_write(&mut self, page: u64, ent: u32) -> Result<(u32, bool)> {
+        let (chunk, _) = self.split_page(page)?;
+        if self.can_overwrite_mapped_mut(chunk, ent) {
+            let b = cubestor_block(ent);
+            if b == 0 || b > self.block_count {
+                return Err(Error::eio(format!(
+                    "{}: map entry {b} is out of range",
+                    self.name
+                )));
+            }
+            return Ok((b, false));
+        }
+        if cubestor_is_block(ent) {
+            // `old_blk` lives in a reflink-shared 2 MiB band: redirect to a
+            // fresh block in a `Private` band instead of breaking the shared
+            // extent in place.
+            let old_blk = cubestor_block(ent);
+            if old_blk == 0 || old_blk > self.block_count {
+                return Err(Error::eio(format!(
+                    "{}: map entry {old_blk} is out of range",
+                    self.name
+                )));
+            }
+            self.ensure_cow_live_initialized()?;
+            match self.alloc_block(chunk) {
+                Ok(new_blk) => return Ok((new_blk, true)),
+                Err(err) if err.errno == libc::ENOSPC => {
+                    if self.reclaim_cow_zero_bands_locked(COW_GC_ZERO_BATCH)? > 0 {
+                        if let Ok(new_blk) = self.alloc_block(chunk) {
+                            return Ok((new_blk, true));
+                        }
+                    }
+                    // High-occupancy circuit breaker: no private space is
+                    // available, so gracefully fall back to in-place overwrite
+                    // rather than returning ENOSPC on an overwrite.
+                    observe::local_cow_gc_circuit_breaker_hit();
+                    return Ok((old_blk, false));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        match self.block_for_unmapped(page) {
+            Ok(claimed) => Ok(claimed),
+            Err(err) if err.errno == libc::ENOSPC && self.cow_bands.is_some() => {
+                if self.reclaim_cow_zero_bands_locked(COW_GC_ZERO_BATCH)? > 0 {
+                    self.block_for_unmapped(page)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    #[inline]
+    fn cow_needs_bg_gc(&self, chunk_filter: Option<usize>) -> bool {
+        !self.shared_fallback
+            && !self.device_writes_closed()
+            && self
+                .cow_bands
+                .as_ref()
+                .is_some_and(|tracker| tracker.needs_bg_gc(chunk_filter))
+    }
+
+    /// Single `local_map` scan to collect reverse `(page, physical_blk)` lists
+    /// for up to `max_victims` lowest-occupancy shared bands.
+    fn collect_cow_gc_victims_locked(
+        &mut self,
+        chunk_filter: Option<usize>,
+        max_victims: usize,
+    ) -> Result<usize> {
+        self.ensure_cow_live_initialized()?;
+        let victim_bands = match &self.cow_bands {
+            Some(tracker) => {
+                tracker.pick_gc_victims(chunk_filter, COW_GC_MAX_OCCUPANCY_PCT, max_victims)
+            }
+            None => return Ok(0),
+        };
+        if victim_bands.is_empty() {
+            return Ok(0);
+        }
+        let mut by_band: HashMap<usize, Vec<(u64, u32)>> =
+            victim_bands.iter().map(|&b| (b, Vec::new())).collect();
+        let (band_blocks, bands_per_chunk, chunks_to_scan) = {
+            let tracker = self.cow_bands.as_ref().unwrap();
+            let mut chunks: Vec<usize> = victim_bands
+                .iter()
+                .map(|&b| tracker.split_band(b).0)
+                .collect();
+            chunks.sort_unstable();
+            chunks.dedup();
+            (tracker.band_blocks, tracker.bands_per_chunk, chunks)
+        };
+        let block_count = self.block_count;
+        for chunk in chunks_to_scan {
+            let chunk_start_page = (chunk as u64) * u64::from(self.chunk_blocks);
+            let chunk_pages = (self.virtual_entries.saturating_sub(chunk_start_page))
+                .min(u64::from(self.nentries));
+            let base_band = chunk * bands_per_chunk;
+            for local in 0..chunk_pages {
+                let page = chunk_start_page + local;
+                let ent = self.local_map_get(page)?;
+                if cubestor_is_block(ent) {
+                    let blk = cubestor_block(ent);
+                    if blk >= 1 && blk <= block_count {
+                        let band_idx = base_band + ((blk - 1) / band_blocks) as usize;
+                        if let Some(list) = by_band.get_mut(&band_idx) {
+                            list.push((page, blk));
+                        }
+                    }
+                }
+            }
+        }
+        let mut pushed = 0usize;
+        if let Some(tracker) = &mut self.cow_bands {
+            for band_idx in victim_bands {
+                if let Some(mut pages) = by_band.remove(&band_idx) {
+                    pages.sort_unstable_by_key(|&(_, blk)| blk);
+                    tracker.push_cached_victim(band_idx, pages);
+                    pushed += 1;
+                }
+            }
+        }
+        Ok(pushed)
     }
 
     #[inline]
@@ -1976,6 +2304,7 @@ impl Image {
         let blk_bytes = self.block_size as usize;
         let map_off = chunk_map_begin(meta_at) + u64::from(start_local) * 4;
         let mut raw_map = [0u8; MAX_BATCH_PAGES * 4];
+        let mut prev_ents = [0u32; MAX_BATCH_PAGES];
         let mut map_changed = false;
         let mut first_map_dirty = usize::MAX;
         let mut last_map_dirty = 0usize;
@@ -1986,6 +2315,7 @@ impl Image {
             let prev = self
                 .read_local_meta_u32(map_off + (i as u64) * 4)
                 .map_err(|e| Error::from_io(&format!("read map {}", self.name), e))?;
+            prev_ents[i] = prev;
             if prev != ent {
                 map_changed = true;
                 let mp = ((local as usize) * 4) / blk_bytes;
@@ -2001,6 +2331,22 @@ impl Image {
                 self.map_dirty[global_page / 8] |= 1u8 << (global_page % 8);
             }
             self.any_map_dirty = true;
+            if self.cow_bands.is_some() {
+                let mut oop_remaps = 0u64;
+                for (i, &blk) in blks.iter().enumerate() {
+                    let ent = blk | map_flags;
+                    if prev_ents[i] != ent {
+                        let (remapped, _) =
+                            self.on_local_map_transition(chunk, prev_ents[i], ent)?;
+                        if remapped {
+                            oop_remaps += 1;
+                        }
+                    }
+                }
+                if oop_remaps > 0 {
+                    observe::local_cow_oop_remap(oop_remaps);
+                }
+            }
         }
 
         let first_local = start_local as usize;
@@ -2320,7 +2666,34 @@ impl Image {
             let start = if at_page_start { page_first } else { bit };
             let base = self.chunk_alloc_offset(chunk);
             let bitmap_len = bitmap_bytes(self.nentries) as usize;
-            let found = {
+            let mut skipped_non_allocatable = false;
+            let found = if !for_shared && self.cow_bands.is_some() {
+                let fd = self.local_fd.as_raw_fd();
+                let mut search_pos = start;
+                let mut hit = None;
+                while search_pos < page_end {
+                    let range = self
+                        .cow_bands
+                        .as_mut()
+                        .unwrap()
+                        .next_allocatable_bit_range_mut(fd, chunk, search_pos, page_end);
+                    let Some((sub_start, sub_end)) = range else {
+                        skipped_non_allocatable = true;
+                        break;
+                    };
+                    if sub_start > search_pos {
+                        skipped_non_allocatable = true;
+                    }
+                    if let Some(found_bit) =
+                        first_free_bit(&self.alloc[base..base + bitmap_len], sub_start, sub_end)
+                    {
+                        hit = Some(found_bit);
+                        break;
+                    }
+                    search_pos = sub_end;
+                }
+                hit
+            } else {
                 let (alloc, _, _) = self.alloc_track_mut(for_shared);
                 first_free_bit(&alloc[base..base + bitmap_len], start, page_end)
             };
@@ -2347,7 +2720,7 @@ impl Image {
             }
             checked = checked.saturating_add(u64::from(page_end - start));
             let (_, page_full, cursor) = self.alloc_track_mut(for_shared);
-            if start == page_first {
+            if start == page_first && !skipped_non_allocatable {
                 page_bit_set(page_full, page);
             }
             cursor[chunk] = page_end % n;
@@ -2733,6 +3106,9 @@ impl Image {
         self.touch_alloc(chunk, lblk)?;
         if self.alloc_cursor[chunk] > 0 {
             self.alloc_cursor[chunk] = self.alloc_cursor[chunk].min(lblk - 1);
+        }
+        if let Some(tracker) = &mut self.cow_bands {
+            tracker.on_block_unlinked(chunk, lblk);
         }
         Ok(())
     }
@@ -3429,31 +3805,9 @@ impl Image {
         if self.shared_fallback {
             return self.write_page_on_shared(page, buf);
         }
+        let (chunk, _) = self.split_page(page)?;
         let ent = self.local_map_get(page)?;
-        if self.can_overwrite_mapped(ent) {
-            let blk = cubestor_block(ent);
-            if blk == 0 || blk > self.block_count {
-                return Err(Error::eio(format!(
-                    "{}: map entry {blk} is out of range",
-                    self.name
-                )));
-            }
-            self.charge_local_write(buf.len() as u64)?;
-            let data_begin = self.data_begin_for_page(page)?;
-            self.write_local_block(data_begin, blk, buf)
-                .map_err(|e| Error::from_io(&format!("pwrite {}", self.name), e))?;
-            if (ent & CUBESTOR_FROM_SHARED) != 0 {
-                self.local_map_set(page, blk)?;
-                self.mark_map(page);
-            }
-            self.delta_set(page)?;
-            self.crc_set_page(page, buf)?;
-            self.data_dirty = true;
-            self.stamp_device_write();
-            return Ok(());
-        }
-
-        let (blk, fresh) = self.block_for_unmapped(page)?;
+        let (blk, fresh) = self.claim_for_write(page, ent)?;
         if let Err(err) = self.charge_local_write(buf.len() as u64) {
             self.release_claim(page, blk, fresh);
             return Err(err);
@@ -3463,8 +3817,14 @@ impl Image {
             self.release_claim(page, blk, fresh);
             return Err(Error::from_io(&format!("pwrite {}", self.name), e));
         }
-        self.local_map_set(page, blk)?;
-        self.mark_map(page);
+        if ent != blk {
+            self.local_map_set(page, blk)?;
+            self.mark_map(page);
+            let (oop, _) = self.on_local_map_transition(chunk, ent, blk)?;
+            if oop {
+                observe::local_cow_oop_remap(1);
+            }
+        }
         self.delta_set(page)?;
         self.crc_set_page(page, buf)?;
         self.data_dirty = true;
@@ -3493,7 +3853,7 @@ impl Image {
                     self.name
                 )));
             }
-            if self.can_overwrite_mapped(ent) {
+            if self.can_overwrite_mapped_mut(chunk, ent) {
                 self.zero_owned_block(page, blk, punch)?;
                 // The block stays allocated. Clearing FROM_SHARED records that
                 // this local copy now differs from the shared baseline.
@@ -3507,6 +3867,17 @@ impl Image {
                 self.stamp_device_write();
                 return Ok(());
             }
+            // Shared 2 MiB band: unlink logically as CUBESTOR_ZERO without
+            // punching a 4 KiB hole in place inside the reflinked extent.
+            self.ensure_cow_live_initialized()?;
+            self.local_map_set(page, CUBESTOR_ZERO)?;
+            self.mark_map(page);
+            self.on_local_map_transition(chunk, ent, CUBESTOR_ZERO)?;
+            self.delta_set(page)?;
+            self.crc_set_zero_page(page)?;
+            self.data_dirty = true;
+            self.stamp_device_write();
+            return Ok(());
         }
         if ent == CUBESTOR_ABSENT {
             if !self.block_remap && !self.full && self.has_shared() {
@@ -3743,6 +4114,35 @@ pub struct ImageEntry {
     prealloc_disabled: Arc<AtomicBool>,
     /// Incremented whenever `reclaim_unused_prealloc` runs on `inner`.
     prealloc_epoch: Arc<AtomicU64>,
+    cow_gc_stop: Arc<AtomicBool>,
+    cow_gc_signal: Arc<(Mutex<bool>, Condvar)>,
+    cow_gc_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl ImageEntry {
+    fn wake_cow_gc(&self) {
+        if self.cow_gc_stop.load(Ordering::Acquire) {
+            return;
+        }
+        let (mu, cv) = &*self.cow_gc_signal;
+        let mut pending = lock_unpoison(mu);
+        *pending = true;
+        cv.notify_one();
+    }
+
+    fn stop_cow_gc(&self) {
+        self.cow_gc_stop.store(true, Ordering::Release);
+        {
+            let (mu, cv) = &*self.cow_gc_signal;
+            let mut pending = lock_unpoison(mu);
+            *pending = true;
+            cv.notify_all();
+        }
+        let handle = lock_unpoison(&self.cow_gc_thread).take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+    }
 }
 
 fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Arc<ImageEntry> {
@@ -3750,7 +4150,10 @@ fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Ar
     let storage = Arc::clone(&img.storage);
     let prealloc_disabled = Arc::clone(&img.prealloc_disabled);
     let prealloc_epoch = Arc::clone(&img.prealloc_epoch);
-    Arc::new(ImageEntry {
+    let start_gc = img.writable && img.cow_bands.is_some();
+    let cow_gc_stop = Arc::new(AtomicBool::new(false));
+    let cow_gc_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let entry = Arc::new(ImageEntry {
         name,
         writable: AtomicBool::new(writable),
         inner: RwLock::new(img),
@@ -3767,7 +4170,281 @@ fn new_entry(name: String, writable: bool, img: Image, ratelimit: RwLimit) -> Ar
         flush_cv: Condvar::new(),
         prealloc_disabled,
         prealloc_epoch,
-    })
+        cow_gc_stop: Arc::clone(&cow_gc_stop),
+        cow_gc_signal: Arc::clone(&cow_gc_signal),
+        cow_gc_thread: Mutex::new(None),
+    });
+    if start_gc {
+        let weak: Weak<ImageEntry> = Arc::downgrade(&entry);
+        let stop = Arc::clone(&cow_gc_stop);
+        let signal = Arc::clone(&cow_gc_signal);
+        if let Ok(handle) = std::thread::Builder::new()
+            .name(format!("cow-gc-{}", entry.name))
+            .spawn(move || cow_gc_worker_loop(weak, stop, signal))
+        {
+            *lock_unpoison(&entry.cow_gc_thread) = Some(handle);
+        }
+    }
+    entry
+}
+
+fn cow_gc_worker_loop(
+    weak: Weak<ImageEntry>,
+    stop: Arc<AtomicBool>,
+    signal: Arc<(Mutex<bool>, Condvar)>,
+) {
+    let (mu, cv) = &*signal;
+    loop {
+        {
+            let mut pending = lock_unpoison(mu);
+            while !*pending && !stop.load(Ordering::Acquire) {
+                pending = cv.wait(pending).unwrap_or_else(|e| e.into_inner());
+            }
+            *pending = false;
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(entry) = weak.upgrade() else {
+            break;
+        };
+        while !stop.load(Ordering::Acquire) {
+            match migrate_one_cow_band(&entry, None, &stop) {
+                Ok(true) => {
+                    let more = {
+                        let img = read_unpoison(&entry.inner);
+                        img.cow_needs_bg_gc(None)
+                    };
+                    if !more {
+                        break;
+                    }
+                }
+                Ok(false) | Err(_) => break,
+            }
+        }
+    }
+}
+
+/// Reclaim dead (`live == 0`) shared bands or migrate one low-occupancy shared
+/// band (`<= 80%` live) into private sequential space, flushing metadata + data
+/// (`fdatasync` crash barrier) before punching the 2 MiB band.
+///
+/// MUST be called with NO `entry.page_locks` and NO `entry.inner` lock held.
+fn migrate_one_cow_band(
+    entry: &Arc<ImageEntry>,
+    chunk_filter: Option<usize>,
+    stop: &AtomicBool,
+) -> Result<bool> {
+    if stop.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+
+    // Step 1: fast path — drain any already-empty bands (zero migration) or
+    // pick a cached / freshly scanned low-occupancy victim band.
+    let (band_idx, pages, local_fd, data_fd, data_begin, block_size, chunk) = {
+        let mut img = write_unpoison(&entry.inner);
+        if img.shared_fallback || img.device_writes_closed() || img.cow_bands.is_none() {
+            return Ok(false);
+        }
+        if img.reclaim_cow_zero_bands_locked(COW_GC_ZERO_BATCH)? > 0 {
+            return Ok(true);
+        }
+        let victim = {
+            let cached = img
+                .cow_bands
+                .as_mut()
+                .and_then(|t| t.pop_cached_victim(chunk_filter));
+            if cached.is_some() {
+                cached
+            } else {
+                let _ = img.collect_cow_gc_victims_locked(chunk_filter, COW_GC_TOPK_CACHE)?;
+                img.cow_bands
+                    .as_mut()
+                    .and_then(|t| t.pop_cached_victim(chunk_filter))
+            }
+        };
+        let Some((band_idx, pages)) = victim else {
+            return Ok(false);
+        };
+        let started = img
+            .cow_bands
+            .as_mut()
+            .is_some_and(|t| t.begin_band_gc(band_idx));
+        if !started {
+            return Ok(false);
+        }
+        let (chunk, _, _) = img.cow_bands.as_ref().unwrap().band_block_range(band_idx);
+        let data_begin = img.chunk_data_begin(chunk);
+        (
+            band_idx,
+            pages,
+            Arc::clone(&img.local_fd),
+            img.data_write_fd(),
+            data_begin,
+            img.block_size as usize,
+            chunk,
+        )
+    };
+
+    // Step 2: lock-free coalesced pread of surviving blocks in `band_idx`.
+    let mut read_bufs: Vec<(u64, u32, Vec<u8>)> = Vec::with_capacity(pages.len());
+    let mut idx = 0usize;
+    while idx < pages.len() {
+        if stop.load(Ordering::Acquire) {
+            let mut img = write_unpoison(&entry.inner);
+            if let Some(t) = &mut img.cow_bands {
+                t.cancel_band_gc(band_idx);
+            }
+            return Ok(false);
+        }
+        let start_blk = pages[idx].1;
+        let mut run = 1usize;
+        while idx + run < pages.len() && run < 256 && pages[idx + run].1 == start_blk + run as u32 {
+            run += 1;
+        }
+        let mut buf = vec![0u8; run * block_size];
+        let off = data_begin + u64::from(start_blk - 1) * (block_size as u64);
+        if let Err(err) = pread_full(local_fd.as_raw_fd(), &mut buf, off) {
+            let mut img = write_unpoison(&entry.inner);
+            if let Some(t) = &mut img.cow_bands {
+                t.cancel_band_gc(band_idx);
+            }
+            return Err(Error::from_io("cow gc pread", err));
+        }
+        for k in 0..run {
+            let (page, blk) = pages[idx + k];
+            read_bufs.push((
+                page,
+                blk,
+                buf[k * block_size..(k + 1) * block_size].to_vec(),
+            ));
+        }
+        idx += run;
+    }
+
+    // Step 3: per-page commit under exact foreground lock order
+    // (`page_lock -> img.inner`), with NO `img.inner` lock held across pwrite.
+    let mut migrated = 0u64;
+    for (page, old_blk, data) in read_bufs {
+        if stop.load(Ordering::Acquire) {
+            let mut img = write_unpoison(&entry.inner);
+            if let Some(t) = &mut img.cow_bands {
+                t.cancel_band_gc(band_idx);
+            }
+            return Ok(false);
+        }
+        let _page_guard = lock_page(&entry.page_locks, page as usize);
+        let claim = {
+            let mut img = write_unpoison(&entry.inner);
+            if img.shared_fallback || img.device_writes_closed() {
+                if let Some(t) = &mut img.cow_bands {
+                    t.cancel_band_gc(band_idx);
+                }
+                return Ok(false);
+            }
+            let ent = img.local_map_get(page)?;
+            if !cubestor_is_block(ent) || cubestor_block(ent) != old_blk {
+                // Foreground concurrently modified or zeroed this page — skip.
+                None
+            } else {
+                match img.alloc_block(chunk) {
+                    Ok(new_blk) => Some((new_blk, ent)),
+                    Err(err) if err.errno == libc::ENOSPC => {
+                        if let Some(t) = &mut img.cow_bands {
+                            t.cancel_band_gc(band_idx);
+                        }
+                        return Ok(false);
+                    }
+                    Err(err) => {
+                        if let Some(t) = &mut img.cow_bands {
+                            t.cancel_band_gc(band_idx);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+        };
+        let Some((new_blk, prev_ent)) = claim else {
+            continue;
+        };
+        if let Err(err) = entry.data_io.write(data_fd, data_begin, new_blk, &data) {
+            let mut img = write_unpoison(&entry.inner);
+            img.release_claim(page, new_blk, true);
+            if let Some(t) = &mut img.cow_bands {
+                t.cancel_band_gc(band_idx);
+            }
+            return Err(Error::from_io("cow gc pwrite", err));
+        }
+        let mut img = write_unpoison(&entry.inner);
+        if img.shared_fallback || img.device_writes_closed() {
+            img.release_claim(page, new_blk, true);
+            if let Some(t) = &mut img.cow_bands {
+                t.cancel_band_gc(band_idx);
+            }
+            return Ok(false);
+        }
+        // Re-verify `local_map[page]` is still `prev_ent` (it must be since we
+        // held `_page_guard` continuously, unless fallback cleared it).
+        let cur_ent = img.local_map_get(page)?;
+        if cur_ent != prev_ent {
+            img.release_claim(page, new_blk, true);
+            continue;
+        }
+        // Preserve `CUBESTOR_FROM_SHARED` and leave `delta` / `crc` intact
+        // since the logical bytes and sync dirtiness did not change.
+        let new_ent = new_blk | (prev_ent & CUBESTOR_FROM_SHARED);
+        img.local_map_set(page, new_ent)?;
+        img.mark_map(page);
+        let _ = img.on_local_map_transition(chunk, prev_ent, new_ent)?;
+        img.data_dirty = true;
+        migrated += 1;
+    }
+
+    // Step 4: crash barrier (`fdatasync`) + 2 MiB `punch_hole` + mark `Private`.
+    let mut img = write_unpoison(&entry.inner);
+    if img.shared_fallback || img.device_writes_closed() {
+        if let Some(t) = &mut img.cow_bands {
+            t.cancel_band_gc(band_idx);
+        }
+        return Ok(false);
+    }
+    let still_live = img
+        .cow_bands
+        .as_ref()
+        .is_none_or(|t| t.band_live(band_idx) > 0);
+    if still_live {
+        if let Some(t) = &mut img.cow_bands {
+            t.cancel_band_gc(band_idx);
+        }
+        return Ok(false);
+    }
+    if let Err(err) = img.flush_locked() {
+        if let Some(t) = &mut img.cow_bands {
+            t.cancel_band_gc(band_idx);
+        }
+        return Err(err);
+    }
+    let (off, len, start_blk, end_blk) = {
+        let tracker = img.cow_bands.as_ref().unwrap();
+        let (off, len) = tracker.band_byte_range(band_idx);
+        let (_, start_blk, end_blk) = tracker.band_block_range(band_idx);
+        (off, len, start_blk, end_blk)
+    };
+    let _ = try_punch_hole(img.local_fd.as_raw_fd(), off, len);
+    let first_page = alloc_page_for_block(start_blk, img.block_size);
+    let last_page = alloc_page_for_block(end_blk, img.block_size);
+    let alloc_pages = img.alloc_pages;
+    for local_page in first_page..=last_page {
+        page_bit_clear(&mut img.alloc_page_full, chunk * alloc_pages + local_page);
+    }
+    if chunk < img.prealloc_end.len() {
+        img.prealloc_end[chunk] = img.prealloc_end[chunk].min(start_blk.saturating_sub(1));
+    }
+    if let Some(t) = &mut img.cow_bands {
+        t.on_band_reclaimed(band_idx);
+    }
+    observe::local_cow_gc_band_reclaimed(false, migrated);
+    Ok(true)
 }
 
 #[allow(dead_code)]
@@ -4357,6 +5034,7 @@ impl CubestorState {
             prealloc_disabled: Arc::new(AtomicBool::new(false)),
             prealloc_epoch: Arc::new(AtomicU64::new(0)),
             alloc_page_full: Vec::new(),
+            cow_bands: None,
             alloc_resident: track.resident,
             alloc_loaded: track.loaded,
             alloc_meta_dirty: false,
@@ -4394,6 +5072,9 @@ impl CubestorState {
         };
         img.prepare_tracking();
         img.attach_local_meta()?;
+        if self.local_cow_remap() && img.writable {
+            img.init_cow_bands();
+        }
         if img.writable && (img.data_dirty || img.any_map_dirty) {
             img.flush_locked()?;
         }
@@ -4583,6 +5264,7 @@ impl CubestorState {
             prealloc_disabled: Arc::new(AtomicBool::new(false)),
             prealloc_epoch: Arc::new(AtomicU64::new(0)),
             alloc_page_full: Vec::new(),
+            cow_bands: None,
             alloc_resident: track.resident,
             alloc_loaded: track.loaded,
             alloc_meta_dirty: false,
@@ -4620,6 +5302,9 @@ impl CubestorState {
         };
         img.prepare_tracking();
         img.attach_local_meta()?;
+        if self.local_cow_remap() && img.writable && img.block_remap {
+            img.init_cow_bands();
+        }
         img.resume_shared_fallback(
             self.fallback_low_bytes,
             self.fallback_high_bytes,
@@ -4868,8 +5553,10 @@ impl CubestorState {
         if !removed {
             return;
         }
+        entry.stop_cow_gc();
         let mut img = write_unpoison(&entry.inner);
         if img.writable {
+            let _ = img.reclaim_cow_zero_bands_locked(usize::MAX);
             img.reclaim_unused_prealloc();
             let _ = img.flush_locked();
         }
@@ -4882,8 +5569,10 @@ impl CubestorState {
         };
         if drained.len() <= 1 {
             for c in drained {
+                c.entry.stop_cow_gc();
                 let mut img = write_unpoison(&c.entry.inner);
                 if img.writable {
+                    let _ = img.reclaim_cow_zero_bands_locked(usize::MAX);
                     img.reclaim_unused_prealloc();
                     let _ = img.flush_locked();
                 }
@@ -4903,8 +5592,10 @@ impl CubestorState {
                     let Some(c) = drained.get(idx) else {
                         break;
                     };
+                    c.entry.stop_cow_gc();
                     let mut img = write_unpoison(&c.entry.inner);
                     if img.writable {
+                        let _ = img.reclaim_cow_zero_bands_locked(usize::MAX);
                         img.reclaim_unused_prealloc();
                         let _ = img.flush_locked();
                     }
@@ -5544,12 +6235,46 @@ impl ExportSession {
         result
     }
 
+    /// When `local-cow-remap` is enabled and no free private bands remain in
+    /// `page`'s chunk (while dead or low-occupancy shared bands exist), run a
+    /// single synchronous 2 MiB band GC pass with NO `page_locks` held.
+    fn maybe_sync_cow_gc(&self, page: u64) {
+        let target_chunk = {
+            let img = read_unpoison(&self.img.inner);
+            if img.shared_fallback || img.device_writes_closed() {
+                return;
+            }
+            let Some(tracker) = &img.cow_bands else {
+                return;
+            };
+            if !tracker.has_potential_shared() || !tracker.live_initialized() {
+                return;
+            }
+            let Ok((chunk, _)) = img.split_page(page) else {
+                return;
+            };
+            if tracker.free_private_bands_in_chunk(chunk) > 0 {
+                return;
+            }
+            if tracker.zero_queue_len() == 0
+                && tracker
+                    .pick_gc_victims(Some(chunk), COW_GC_MAX_OCCUPANCY_PCT, 1)
+                    .is_empty()
+            {
+                return;
+            }
+            chunk
+        };
+        let _ = migrate_one_cow_band(&self.img, Some(target_chunk), &self.img.cow_gc_stop);
+    }
+
     fn write_partial_page<F>(&self, page: u64, scratch: &mut [u8], mutate: F) -> Result<()>
     where
         F: FnOnce(&mut [u8]),
     {
+        self.maybe_sync_cow_gc(page);
         let _page = lock_page(&self.img.page_locks, page as usize);
-        let (meta_fd, data_fd, data_begin, blk, fresh, was_cached, prealloc, prealloc_epoch) = {
+        let (meta_fd, data_fd, data_begin, chunk, blk, fresh, was_cached, prealloc, prealloc_epoch) = {
             let mut img = write_unpoison(&self.img.inner);
             if img.device_writes_closed() {
                 return Err(img.device_write_error());
@@ -5573,48 +6298,30 @@ impl ExportSession {
             )?;
             mutate(scratch);
 
+            let (chunk, _) = img.split_page(page)?;
             let ent = img.local_map_get(page)?;
             let meta_fd = img.local_fd.as_raw_fd();
             let data_fd = img.data_write_fd();
             let data_begin = img.data_begin_for_page(page)?;
             let prealloc_epoch = img.prealloc_epoch.load(Ordering::Acquire);
-            if img.can_overwrite_mapped(ent) {
-                let b = cubestor_block(ent);
-                if b == 0 || b > img.block_count {
-                    return Err(Error::eio(format!(
-                        "{}: map entry {b} is out of range",
-                        img.name
-                    )));
-                }
-                (
-                    meta_fd,
-                    data_fd,
-                    data_begin,
-                    b,
-                    false,
-                    (ent & CUBESTOR_FROM_SHARED) != 0,
-                    None,
-                    prealloc_epoch,
-                )
+            let (b, fresh) = img.claim_for_write(page, ent)?;
+            let prealloc = if fresh {
+                img.plan_prealloc(chunk, b, self.prealloc_window_bytes())
             } else {
-                let (b, fresh) = img.block_for_unmapped(page)?;
-                let prealloc = if fresh {
-                    let (chunk, _) = img.split_page(page)?;
-                    img.plan_prealloc(chunk, b, self.prealloc_window_bytes())
-                } else {
-                    None
-                };
-                (
-                    meta_fd,
-                    data_fd,
-                    data_begin,
-                    b,
-                    fresh,
-                    false,
-                    prealloc,
-                    prealloc_epoch,
-                )
-            }
+                None
+            };
+            let was_cached = !fresh && (ent & CUBESTOR_FROM_SHARED) != 0;
+            (
+                meta_fd,
+                data_fd,
+                data_begin,
+                chunk,
+                b,
+                fresh,
+                was_cached,
+                prealloc,
+                prealloc_epoch,
+            )
         };
 
         if let Some(planned) = prealloc {
@@ -5635,15 +6342,26 @@ impl ExportSession {
             return Err(Error::from_io(&format!("pwrite {}", self.img.name), err));
         }
 
-        let mut img = write_unpoison(&self.img.inner);
-        if fresh || was_cached || img.local_map_get(page)? != blk {
-            img.local_map_set(page, blk)?;
-            img.mark_map(page);
+        let wake_gc = {
+            let mut img = write_unpoison(&self.img.inner);
+            let prev_ent = img.local_map_get(page)?;
+            if fresh || was_cached || prev_ent != blk {
+                img.local_map_set(page, blk)?;
+                img.mark_map(page);
+                let (oop, _) = img.on_local_map_transition(chunk, prev_ent, blk)?;
+                if oop {
+                    observe::local_cow_oop_remap(1);
+                }
+            }
+            img.delta_set(page)?;
+            img.crc_set_page(page, scratch)?;
+            img.data_dirty = true;
+            img.stamp_device_write();
+            img.cow_needs_bg_gc(Some(chunk))
+        };
+        if wake_gc {
+            self.img.wake_cow_gc();
         }
-        img.delta_set(page)?;
-        img.crc_set_page(page, scratch)?;
-        img.data_dirty = true;
-        img.stamp_device_write();
         Ok(())
     }
 
@@ -5753,13 +6471,14 @@ impl ExportSession {
         count: usize,
         blk: usize,
     ) -> Result<()> {
+        self.maybe_sync_cow_gc(start_page);
         let _guards = lock_page_range(&self.img.page_locks, start_page, count, write_unpoison);
         let mut blks = [0u32; MAX_BATCH_PAGES];
         let mut meta_needed = false;
 
         // Fast path under RwLock::read: when fallback state needs no transition
-        // and all pages in the batch already own local blocks, coalesce writes
-        // without acquiring RwLock::write before I/O.
+        // and all pages in the batch already own private local blocks, coalesce
+        // writes without acquiring RwLock::write before I/O.
         let fast_mapped = {
             let img = read_unpoison(&self.img.inner);
             if img.device_writes_closed() {
@@ -5768,11 +6487,12 @@ impl ExportSession {
             if self.needs_fallback_reconcile(&img) || img.shared_fallback {
                 None
             } else {
+                let (chunk, start_local) = img.split_page(start_page)?;
                 let mut all_mapped = true;
                 for (i, slot) in blks.iter_mut().enumerate().take(count) {
                     let page = start_page + i as u64;
                     let ent = img.local_map_get(page)?;
-                    if !img.can_overwrite_mapped(ent) {
+                    if !img.can_overwrite_mapped_fast(chunk, ent) {
                         all_mapped = false;
                         break;
                     }
@@ -5789,7 +6509,6 @@ impl ExportSession {
                     }
                 }
                 if all_mapped {
-                    let (chunk, start_local) = img.split_page(start_page)?;
                     Some((
                         img.data_write_fd(),
                         img.data_begin_for_page(start_page)?,
@@ -5892,29 +6611,15 @@ impl ExportSession {
             for i in 0..count {
                 let page = start_page + i as u64;
                 let ent = img.local_map_get(page)?;
-                if img.can_overwrite_mapped(ent) {
-                    let b = cubestor_block(ent);
-                    if b == 0 || b > img.block_count {
+                match img.claim_for_write(page, ent) {
+                    Ok(claimed) => {
+                        claims[i] = claimed;
+                    }
+                    Err(err) => {
                         for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(i) {
                             img.release_claim(start_page + k as u64, blk_no, is_new);
                         }
-                        return Err(Error::eio(format!(
-                            "{}: map entry {b} is out of range",
-                            img.name
-                        )));
-                    }
-                    claims[i] = (b, false);
-                } else {
-                    match img.block_for_unmapped(page) {
-                        Ok(claimed) => {
-                            claims[i] = claimed;
-                        }
-                        Err(err) => {
-                            for (k, &(blk_no, is_new)) in claims.iter().enumerate().take(i) {
-                                img.release_claim(start_page + k as u64, blk_no, is_new);
-                            }
-                            return Err(err);
-                        }
+                        return Err(err);
                     }
                 }
                 blks[i] = claims[i].0;
@@ -5986,11 +6691,18 @@ impl ExportSession {
             i += sub_len;
         }
 
-        let mut img = write_unpoison(&self.img.inner);
-        for i in 0..count {
-            img.crc_set_page(start_page + i as u64, &buf[i * blk..(i + 1) * blk])?;
+        let wake_gc = {
+            let mut img = write_unpoison(&self.img.inner);
+            for i in 0..count {
+                img.crc_set_page(start_page + i as u64, &buf[i * blk..(i + 1) * blk])?;
+            }
+            img.commit_local_run(chunk, start_local, &blks[..count], 0, false)?;
+            img.cow_needs_bg_gc(Some(chunk))
+        };
+        if wake_gc {
+            self.img.wake_cow_gc();
         }
-        img.commit_local_run(chunk, start_local, &blks[..count], 0, false)
+        Ok(())
     }
 
     fn write_physical_runs(
@@ -6321,7 +7033,7 @@ impl ExportSession {
     ) -> Result<()> {
         let _guards = lock_page_range(&self.img.page_locks, start_page, count, write_unpoison);
         let mut owned: Vec<(u64, u32, bool)> = Vec::new();
-        let (meta_fd, data_fd, data_begin, block_size) = {
+        let (meta_fd, data_fd, data_begin, block_size, wake_gc) = {
             let mut img = write_unpoison(&self.img.inner);
             if img.device_writes_closed() {
                 return Err(img.device_write_error());
@@ -6335,11 +7047,12 @@ impl ExportSession {
                 }
                 return Ok(());
             }
-            let _ = img.split_page(start_page)?;
+            let (chunk, _) = img.split_page(start_page)?;
             let meta_fd = img.local_fd.as_raw_fd();
             let data_fd = img.data_write_fd();
             let data_begin = img.data_begin_for_page(start_page)?;
             let block_size = img.block_size;
+            let mut wake_gc = false;
             for i in 0..count {
                 let page = start_page + i as u64;
                 let ent = img.local_map_get(page)?;
@@ -6350,6 +7063,20 @@ impl ExportSession {
                             "{}: map entry {b} is out of range",
                             img.name
                         )));
+                    }
+                    if !img.can_overwrite_mapped_mut(chunk, ent) {
+                        // Shared 2 MiB band: unlink logically as CUBESTOR_ZERO
+                        // without punching a 4 KiB hole inside the reflinked extent.
+                        img.ensure_cow_live_initialized()?;
+                        img.local_map_set(page, CUBESTOR_ZERO)?;
+                        img.mark_map(page);
+                        img.on_local_map_transition(chunk, ent, CUBESTOR_ZERO)?;
+                        img.delta_set(page)?;
+                        img.crc_set_zero_page(page)?;
+                        img.data_dirty = true;
+                        img.stamp_device_write();
+                        wake_gc = true;
+                        continue;
                     }
                     owned.push((page, b, false));
                     continue;
@@ -6381,8 +7108,12 @@ impl ExportSession {
                 }
                 return Err(Error::eio(format!("{}: invalid map entry {ent}", img.name)));
             }
-            (meta_fd, data_fd, data_begin, block_size)
+            let wake_gc = wake_gc && img.cow_needs_bg_gc(Some(chunk));
+            (meta_fd, data_fd, data_begin, block_size, wake_gc)
         };
+        if wake_gc {
+            self.img.wake_cow_gc();
+        }
 
         if owned.is_empty() {
             return Ok(());
