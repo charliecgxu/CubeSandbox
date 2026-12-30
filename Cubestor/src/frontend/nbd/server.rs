@@ -236,7 +236,13 @@ impl Frontend for NbdServer {
     fn drain_hook(&self) -> Option<crate::core::DrainHook> {
         let pool = self.pool.as_ref().map(Arc::clone)?;
         Some(Arc::new(
-            move |export_name: &str, _target_id: Option<u16>| pool.drain_export(export_name),
+            move |export_name: &str, target_id: Option<u16>| {
+                // Never interpret a targeted request as an export-wide drain.
+                if target_id.is_some() {
+                    return 0;
+                }
+                pool.drain_export(export_name)
+            },
         ))
     }
 }
@@ -752,6 +758,11 @@ mod tests {
         read_exact(&mut sock, &mut got);
         assert_eq!(got, valid);
 
+        // A legacy "DRAIN_EXPORT disk 7" must not drain the NBD export "disk".
+        let drain = server.drain_hook().unwrap();
+        assert_eq!(drain("disk", Some(7)), 0);
+        assert_eq!(drain("disk", None), 1);
+        drop(drain);
         drop(sock);
         drop(server);
 

@@ -190,6 +190,7 @@ pub struct UblkDeviceRuntime {
     pub readonly: bool,
     pub max_io_bytes: u32,
     pub stopping: AtomicBool,
+    drain_lease: crate::frontend::defer::DrainLease,
     drain: Arc<QueueDrainSignal>,
 }
 
@@ -209,12 +210,22 @@ impl UblkDeviceRuntime {
             readonly,
             max_io_bytes,
             stopping: AtomicBool::new(false),
+            drain_lease: crate::frontend::defer::DrainLease::new(),
             drain: Arc::new(QueueDrainSignal::new(nr_queues)),
         }
     }
 
     pub fn mark_stopping(&self) {
         self.stopping.store(true, Ordering::Release);
+    }
+
+    pub fn arm_drain(&self, ttl: Duration) {
+        self.drain_lease.arm(ttl);
+    }
+
+    #[inline]
+    pub fn is_draining(&self) -> bool {
+        self.stopping.load(Ordering::Acquire) || self.drain_lease.is_active()
     }
 
     fn drain_signal(&self) -> Arc<QueueDrainSignal> {
@@ -870,7 +881,6 @@ fn worker_main(worker_id: usize, handle: Arc<WorkerHandle>, ready_tx: SyncSender
                     &mut timer,
                     &mut io_buf,
                     token,
-                    true,
                 );
             }
             if !io_buf.fills.is_empty() {
@@ -1015,7 +1025,7 @@ fn process_mailbox(
                 due_tokens.clear();
                 timer.drain_device(slots, dev_id, due_tokens);
                 for &token in due_tokens.iter() {
-                    retry_deferred_token(handle, ring, slots, timer, io_buf, token, false);
+                    retry_deferred_token(handle, ring, slots, timer, io_buf, token);
                 }
                 io_buf.submit(ring);
             }
@@ -1084,8 +1094,7 @@ fn handle_io_cqe(
                     return;
                 }
             };
-            let allow_defer = !slot.dev.stopping.load(Ordering::Acquire);
-            execute_and_commit(slot, ring, timer, token, desc, io_buf, allow_defer, None)
+            execute_and_commit(slot, ring, timer, token, desc, io_buf, None)
         }
     };
 
@@ -1102,7 +1111,6 @@ fn retry_deferred_token(
     timer: &mut LocalTimer,
     io_buf: &mut WorkerBuf,
     token: u64,
-    allow_defer: bool,
 ) {
     let (gen, slot_id, tag) = decode_io_token(token);
     let prior_perf = timer.take_perf(token);
@@ -1117,8 +1125,7 @@ fn retry_deferred_token(
             Some(d) => d,
             None => return,
         };
-        let defer = allow_defer && !slot.dev.stopping.load(Ordering::Acquire);
-        execute_and_commit(slot, ring, timer, token, desc, io_buf, defer, prior_perf)
+        execute_and_commit(slot, ring, timer, token, desc, io_buf, prior_perf)
     };
 
     if retire {
@@ -1127,7 +1134,6 @@ fn retry_deferred_token(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_and_commit(
     slot: &mut QueueSlot,
     ring: &mut IoUring,
@@ -1135,7 +1141,6 @@ fn execute_and_commit(
     token: u64,
     desc: UblkIoDesc,
     io_buf: &mut WorkerBuf,
-    allow_defer: bool,
     prior_perf: Option<crate::perf::DeferredPerf>,
 ) -> bool {
     let (_, _, tag) = decode_io_token(token);
@@ -1159,11 +1164,17 @@ fn execute_and_commit(
         tag,
         desc,
         &mut io_buf.data[io_buf.used..],
-        allow_defer,
+        // A queued drain wakeup may outlive the lease or a failed STOP_DEV.
+        !slot.dev.is_draining(),
         &mut cache,
     ) {
         ExecOutcome::Done(result) => result,
         ExecOutcome::Throttle(wait) => {
+            let wait = if slot.dev.is_draining() {
+                Duration::ZERO
+            } else {
+                wait
+            };
             timer.schedule(token, wait, perf_req.suspend_for_throttle());
             return false;
         }

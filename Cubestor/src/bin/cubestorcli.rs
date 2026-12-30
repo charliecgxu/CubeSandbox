@@ -31,7 +31,7 @@ use std::process;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cubestor::backend::overlay::format::{
     align4096, alloc_page_count, alloc_page_for_block, alloc_set, alloc_test, apply_local_header,
@@ -6836,25 +6836,157 @@ impl IoStream {
     }
 }
 
-fn try_connect_endpoint(addr: &str) -> Result<IoStream, (ErrorCode, i32, String)> {
+fn connect_unix_with_deadline(path: &Path, deadline: Instant) -> io::Result<UnixStream> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    // SAFETY: `libc::sockaddr_un` is a plain C struct zero-initialized before setting fields.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    if bytes.is_empty() || bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid unix socket path length",
+        ));
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        addr.sun_path[i] = b as libc::c_char;
+    }
+    let sock_len = (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1) as libc::socklen_t;
+
+    // SAFETY: valid AF_UNIX non-blocking stream socket creation.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_UNIX,
+            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            0,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Wrap immediately so the fd is closed on every error path.
+    // SAFETY: `raw` is a freshly created owned AF_UNIX stream socket descriptor.
+    let stream = unsafe { UnixStream::from_raw_fd(raw) };
+
+    loop {
+        // SAFETY: `raw` is owned by `stream`; `addr` is initialized for `sock_len` bytes.
+        let rc = unsafe {
+            libc::connect(
+                raw,
+                &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+                sock_len,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => {
+                // On Linux, non-blocking AF_UNIX connect returns EAGAIN when
+                // the listener's backlog is full without enqueuing.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+                }
+                thread::sleep(remaining.min(Duration::from_millis(10)));
+            }
+            Some(libc::EINPROGRESS) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+                }
+                let mut pfd = libc::pollfd {
+                    fd: raw,
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                // SAFETY: `pfd` is a valid stack-allocated pollfd.
+                let prc = unsafe { libc::poll(&mut pfd, 1, ms) };
+                if prc < 0 {
+                    let perr = io::Error::last_os_error();
+                    if perr.raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    return Err(perr);
+                }
+                if prc == 0 {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+                }
+                let mut so_err: libc::c_int = 0;
+                let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: `so_err` and `opt_len` are valid stack pointers for getsockopt.
+                if unsafe {
+                    libc::getsockopt(
+                        raw,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        &mut so_err as *mut libc::c_int as *mut libc::c_void,
+                        &mut opt_len,
+                    )
+                } != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                if so_err != 0 {
+                    return Err(io::Error::from_raw_os_error(so_err));
+                }
+                break;
+            }
+            _ => return Err(err),
+        }
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+fn try_connect_endpoint_with_deadline(
+    addr: &str,
+    deadline: Option<Instant>,
+) -> Result<IoStream, (ErrorCode, i32, String)> {
     match cubestor::control::parse_endpoint(addr) {
         Ok(cubestor::control::ListenAddr::Tcp(sa)) => {
-            let stream = TcpStream::connect_timeout(&sa, Duration::from_secs(5)).map_err(|e| {
-                let (errno, msg) = format_io_error(format!("connect {addr}"), &e);
+            let wait = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err((
+                            ErrorCode::DaemonUnavailable,
+                            libc::ETIMEDOUT,
+                            format!("connect {addr}: timed out"),
+                        ));
+                    }
+                    rem
+                }
+                None => Duration::from_secs(5),
+            };
+            let stream = TcpStream::connect_timeout(&sa, wait).map_err(|e| {
+                let (errno, msg) = format_control_io_error(format!("connect {addr}"), &e);
                 (ErrorCode::DaemonUnavailable, errno, msg)
             })?;
             let _ = stream.set_nodelay(true);
             Ok(IoStream::Tcp(stream))
         }
         Ok(cubestor::control::ListenAddr::Unix(path)) => {
-            let stream = UnixStream::connect(&path).map_err(|e| {
-                let (errno, msg) = format_io_error(format!("connect {}", path.display()), &e);
+            let res = match deadline {
+                Some(dl) => connect_unix_with_deadline(&path, dl),
+                None => UnixStream::connect(&path),
+            };
+            let stream = res.map_err(|e| {
+                let (errno, msg) =
+                    format_control_io_error(format!("connect {}", path.display()), &e);
                 (ErrorCode::DaemonUnavailable, errno, msg)
             })?;
             Ok(IoStream::Unix(stream))
         }
         Err(err) => Err((ErrorCode::InvalidArgument, libc::EINVAL, err)),
     }
+}
+
+fn try_connect_endpoint(addr: &str) -> Result<IoStream, (ErrorCode, i32, String)> {
+    try_connect_endpoint_with_deadline(addr, None)
 }
 
 fn connect_endpoint(addr: &str) -> IoStream {
@@ -9669,78 +9801,28 @@ fn nvme_address_endpoint(address: &str) -> Option<String> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DrainOutcome {
-    Skipped,
-    Sent,
-    DaemonUnavailable,
-    OtherError,
-}
-
-fn try_drain_export_best_effort(
-    control: Option<&str>,
-    export: &str,
-    target_cntlid: Option<u16>,
-) -> DrainOutcome {
+fn try_drain_export_best_effort(control: Option<&str>, export: &str, target_cntlid: Option<u16>) {
     if export.is_empty() {
-        return DrainOutcome::Skipped;
+        return;
     }
     let Some(ep) = control.filter(|s| !s.is_empty()) else {
-        return DrainOutcome::Skipped;
+        return;
     };
     if matches!(
         cubestor::control::parse_endpoint(ep),
         Ok(cubestor::control::ListenAddr::Unix(_))
     ) {
-        let cmd = match target_cntlid {
-            Some(id) => format!("DRAIN_EXPORT {export} {id}\n"),
-            None => format!("DRAIN_EXPORT {export}\n"),
-        };
-        match try_fetch_control(ep, &cmd) {
-            Ok(_) => DrainOutcome::Sent,
-            Err((Some(ErrorCode::DaemonUnavailable), _, _)) => DrainOutcome::DaemonUnavailable,
-            Err(_) => DrainOutcome::OtherError,
-        }
-    } else {
-        DrainOutcome::Skipped
-    }
-}
-
-fn try_probe_daemon_alive(control: Option<&str>) -> DrainOutcome {
-    let Some(ep) = control.filter(|s| !s.is_empty()) else {
-        return DrainOutcome::Skipped;
-    };
-    match try_fetch_control(ep, "STATS\n") {
-        Ok(_) => DrainOutcome::Sent,
-        Err((Some(ErrorCode::DaemonUnavailable), _, _)) => DrainOutcome::DaemonUnavailable,
-        Err(_) => DrainOutcome::OtherError,
-    }
-}
-
-fn parse_nvme_cntlid(raw: &str) -> Option<u16> {
-    let trimmed = raw.trim();
-    if let Some(hex) = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-    {
-        u16::from_str_radix(hex, 16).ok()
-    } else {
-        trimmed.parse::<u16>().ok()
+        let cmd = cubestor::control::drain_export_command(export, target_cntlid);
+        let _ = try_fetch_control(ep, &cmd);
     }
 }
 
 fn nvme_controller_cntlid(controller: &str) -> Option<u16> {
-    let raw = fs::read_to_string(format!("/sys/class/nvme/{controller}/cntlid")).ok()?;
-    parse_nvme_cntlid(&raw)
-}
-
-fn nvme_export_attached_elsewhere(skip_controller: &str, want_name: &str) -> bool {
-    if want_name.is_empty() {
-        return false;
-    }
-    cubestor_nvme_namespaces()
-        .iter()
-        .any(|other| other.controller != skip_controller && other.name == want_name)
+    fs::read_to_string(format!("/sys/class/nvme/{controller}/cntlid"))
+        .ok()?
+        .trim()
+        .parse::<u16>()
+        .ok()
 }
 
 fn nvme_controller_control(controller: &str, binding_control: Option<&str>) -> Option<String> {
@@ -9750,6 +9832,15 @@ fn nvme_controller_control(controller: &str, binding_control: Option<&str>) -> O
     let addr = fs::read_to_string(format!("/sys/class/nvme/{controller}/address")).ok()?;
     let endpoint = nvme_address_endpoint(addr.trim())?;
     resolve_attach_control(None, &endpoint)
+}
+
+fn try_drain_nvme_controller(controller: &str, export: &str, binding_control: Option<&str>) {
+    // A missing cntlid means broadcast on the wire, not "unknown controller".
+    let Some(id) = nvme_controller_cntlid(controller) else {
+        return;
+    };
+    let control = nvme_controller_control(controller, binding_control);
+    try_drain_export_best_effort(control.as_deref(), export, Some(id));
 }
 
 fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&str>) {
@@ -9779,18 +9870,7 @@ fn disconnect_nvme_namespaces(selected: &[&NvmeNamespace], local_dir: Option<&st
                         gen,
                     }
                 });
-            let control = nvme_controller_control(&ns.controller, binding_control.as_deref());
-            if let Some(cntlid) = nvme_controller_cntlid(&ns.controller) {
-                let outcome =
-                    try_drain_export_best_effort(control.as_deref(), &ns.name, Some(cntlid));
-                if outcome == DrainOutcome::OtherError
-                    && !nvme_export_attached_elsewhere(&ns.controller, &ns.name)
-                {
-                    let _ = try_drain_export_best_effort(control.as_deref(), &ns.name, None);
-                }
-            } else if !nvme_export_attached_elsewhere(&ns.controller, &ns.name) {
-                let _ = try_drain_export_best_effort(control.as_deref(), &ns.name, None);
-            }
+            try_drain_nvme_controller(&ns.controller, &ns.name, binding_control.as_deref());
             nvme_delete_controller(&ns.controller);
             unique.push((ns, snap));
         }
@@ -10074,11 +10154,6 @@ fn should_handle_ublk_listen(listen: Option<&str>) -> bool {
     find_registered_server(endpoint).is_some_and(|(pid, argv)| daemon_argv_is_ublk(pid, &argv))
 }
 
-enum FlushUblkOutcome {
-    Flushed(io::Result<()>),
-    ForceDetached,
-}
-
 fn ublk_dev_control(path: &str, endpoint: &str) -> Option<String> {
     let bindings_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
     if let Ok((major, minor)) = cubestor::bindings::device_major_minor(Path::new(path)) {
@@ -10091,117 +10166,10 @@ fn ublk_dev_control(path: &str, endpoint: &str) -> Option<String> {
     resolve_attach_control(None, endpoint)
 }
 
-fn ublk_dev_became_orphan(dev_id: u32) -> bool {
-    match cubestor::frontend::ublk::probe_kernel_device(dev_id) {
-        Ok(None) => true,
-        Ok(Some(info)) => {
-            info.state == cubestor::frontend::ublk::uapi::UBLK_S_DEV_QUIESCED
-                || info.state == cubestor::frontend::ublk::uapi::UBLK_S_DEV_DEAD
-                || (info.ublksrv_pid > 0
-                    && !cubestor::frontend::nbd::pid_is_live(info.ublksrv_pid as u32))
-        }
-        Err(_) => false,
-    }
-}
-
-/// Flushes a live ublk block device while guarding against `cubestord` dying
-/// mid-flush. If `cubestord` crashes right before or during `fsync`, the
-/// kernel transitions the device to `UBLK_S_DEV_QUIESCED`, which would block
-/// `fsync` indefinitely in D state; observing that state lets us force-stop
-/// the device immediately to unblock `fsync` and finish offline teardown.
-fn flush_ublk_device_guarded(dev_id: u32, path: &str, light: bool) -> FlushUblkOutcome {
-    if !Path::new(path).exists() {
-        return FlushUblkOutcome::Flushed(Ok(()));
-    }
-    let state = std::sync::Arc::new((
-        std::sync::Mutex::new(None::<io::Result<()>>),
-        std::sync::Condvar::new(),
-    ));
-    let state_w = std::sync::Arc::clone(&state);
-    let path_owned = path.to_string();
-    let handle = thread::spawn(move || {
-        let res = flush_device_try(&path_owned, light);
-        let (lock, cv) = &*state_w;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = Some(res);
-            cv.notify_all();
-        }
-    });
-
-    let (lock, cv) = &*state;
-    let mut forced = false;
-    let res = loop {
-        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() {
-            break guard;
-        }
-        let (guard, _) = cv
-            .wait_timeout(guard, Duration::from_millis(50))
-            .unwrap_or_else(|e| e.into_inner());
-        if guard.is_some() {
-            break guard;
-        }
-        drop(guard);
-        if !forced && ublk_dev_became_orphan(dev_id) {
-            forced = true;
-            let _ = cubestor::frontend::ublk::force_detach_kernel_device(dev_id);
-        }
-    };
-    let flush_res = res
-        .as_ref()
-        .map(|r| match r {
-            Ok(()) => Ok(()),
-            Err(e) => Err(io::Error::from_raw_os_error(
-                e.raw_os_error().unwrap_or(libc::EIO),
-            )),
-        })
-        .unwrap_or_else(|| Err(io::Error::from_raw_os_error(libc::EIO)));
-    drop(res);
-    let _ = handle.join();
-    if forced {
-        FlushUblkOutcome::ForceDetached
-    } else {
-        FlushUblkOutcome::Flushed(flush_res)
-    }
-}
-
-fn cleanup_ublk_bindings_after_offline_detach(
-    bind_dir: &Path,
-    unified_dir: &Path,
-    dev_id: u32,
-    listen: &str,
-    ino: u64,
-    unified_snap: Option<(u32, u32, Option<u64>)>,
-) {
-    cubestor::frontend::ublk::remove_binding_if_matches(bind_dir, dev_id, ino);
-    if let Some((major, minor, gen)) = unified_snap {
-        if ino != 0 || gen.is_some() {
-            cubestor::bindings::remove_if_matches(unified_dir, major, minor, ino, gen);
-            return;
-        }
-    }
-    for ub in cubestor::bindings::list_bindings(unified_dir) {
-        if ub.frontend == "ublk"
-            && ub.dev == format!("ublkb{dev_id}")
-            && endpoints_match(&ub.instance, listen)
-            && !cubestor::bindings::verify_binding(&ub)
-        {
-            cubestor::bindings::remove_if_matches(
-                unified_dir,
-                ub.major,
-                ub.minor,
-                ub.sysfs_ino,
-                Some(ub.gen),
-            );
-        }
-    }
-}
-
 fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, light: bool) {
     let dev_id = cubestor::frontend::ublk::parse_ublk_dev_id(dev)
         .unwrap_or_else(|| die(format!("device must be /dev/ublkbN, not '{dev}'")));
     let bind_dir = Path::new(cubestor::frontend::ublk::BIND_DIR);
-    let unified_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
     let binding = cubestor::frontend::ublk::read_binding(bind_dir, dev_id);
     let endpoint = listen
         .map(str::to_string)
@@ -10235,40 +10203,12 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
     if let Some(export_name) = owned_export {
         let control = ublk_dev_control(&path, &endpoint);
         try_drain_export_best_effort(control.as_deref(), &export_name, None);
-        let pre_ino = binding
-            .as_ref()
-            .map(|b| b.sysfs_ino)
-            .filter(|&v| v != 0)
-            .unwrap_or_else(|| cubestor::frontend::ublk::ublk_block_sysfs_ino(dev_id).unwrap_or(0));
-        let pre_unified_snap = cubestor::bindings::device_major_minor(Path::new(&path))
-            .ok()
-            .map(|(major, minor)| {
-                let gen = cubestor::bindings::read_binding(unified_dir, major, minor)
-                    .filter(|ub| ub.frontend == "ublk" && (pre_ino == 0 || ub.sysfs_ino == pre_ino))
-                    .map(|ub| ub.gen);
-                (major, minor, gen)
-            });
-
-        let flush_err = match flush_ublk_device_guarded(dev_id, &path, light) {
-            FlushUblkOutcome::ForceDetached => {
-                cleanup_ublk_bindings_after_offline_detach(
-                    bind_dir,
-                    unified_dir,
-                    dev_id,
-                    binding
-                        .as_ref()
-                        .map(|b| b.listen.as_str())
-                        .unwrap_or(&endpoint),
-                    pre_ino,
-                    pre_unified_snap,
-                );
-                fence_volume(local_dir, &export_name);
-                say!("detached {path}");
-                return;
+        let mut flush_err: Option<io::Error> = None;
+        if Path::new(&path).exists() {
+            if let Err(err) = flush_device_try(&path, light) {
+                flush_err = Some(err);
             }
-            FlushUblkOutcome::Flushed(Ok(())) => None,
-            FlushUblkOutcome::Flushed(Err(err)) => Some(err),
-        };
+        }
         match cubestor::frontend::ublk::rpc_detach_dev(&endpoint, dev_id) {
             Ok(items) => {
                 for item in items {
@@ -10280,12 +10220,7 @@ fn detach_ublk_dev(dev: &str, listen: Option<&str>, local_dir: Option<&str>, lig
                 }
                 return;
             }
-            Err(err) => {
-                if !ublk_dev_became_orphan(dev_id) {
-                    die_errno(libc::EIO, format!("detach {path}: {err}"));
-                }
-                // Daemon died right after flush; fall through to offline escape hatch.
-            }
+            Err(err) => die_errno(libc::EIO, format!("detach {path}: {err}")),
         }
     }
 
@@ -10401,27 +10336,8 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
                     let path = format!("/dev/ublkb{}", item.dev_id);
                     let control = ublk_dev_control(&path, endpoint);
                     try_drain_export_best_effort(control.as_deref(), &item.name, None);
-                    match flush_ublk_device_guarded(item.dev_id, &path, light) {
-                        FlushUblkOutcome::ForceDetached => {
-                            let bind_dir = Path::new(cubestor::frontend::ublk::BIND_DIR);
-                            let unified_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
-                            let ino = cubestor::frontend::ublk::read_binding(bind_dir, item.dev_id)
-                                .map(|b| b.sysfs_ino)
-                                .unwrap_or(0);
-                            cleanup_ublk_bindings_after_offline_detach(
-                                bind_dir,
-                                unified_dir,
-                                item.dev_id,
-                                endpoint,
-                                ino,
-                                None,
-                            );
-                            detached_ids.insert(item.dev_id);
-                            fence_volume(local_dir, &item.name);
-                            say!("detached {path}");
-                        }
-                        FlushUblkOutcome::Flushed(Ok(())) => {}
-                        FlushUblkOutcome::Flushed(Err(err)) => {
+                    if Path::new(&path).exists() {
+                        if let Err(err) = flush_device_try(&path, light) {
                             if flush_err.is_none() {
                                 flush_err = Some((path, err));
                             }
@@ -10436,13 +10352,7 @@ fn detach_ublk_all(listen: Option<&str>, local_dir: Option<&str>, light: bool) {
                             say!("detached {}", item.device);
                         }
                     }
-                    Err(err) => {
-                        // If the daemon died mid-detach, let the binding sweep
-                        // below finish cleaning up any remaining QUIESCED devs.
-                        if cubestor::frontend::ublk::rpc_list(endpoint).is_ok() {
-                            die_errno(libc::EIO, format!("detach ublk all: {err}"));
-                        }
-                    }
+                    Err(err) => die_errno(libc::EIO, format!("detach ublk all: {err}")),
                 }
             }
         }
@@ -10489,28 +10399,12 @@ fn detach_ublk_by_name(
             let path = format!("/dev/ublkb{dev_id}");
             let control = ublk_dev_control(&path, endpoint);
             try_drain_export_best_effort(control.as_deref(), want, None);
-            let flush_err = match flush_ublk_device_guarded(dev_id, &path, light) {
-                FlushUblkOutcome::ForceDetached => {
-                    let bind_dir = Path::new(cubestor::frontend::ublk::BIND_DIR);
-                    let unified_dir = Path::new(cubestor::bindings::BINDINGS_DIR);
-                    let ino = cubestor::frontend::ublk::read_binding(bind_dir, dev_id)
-                        .map(|b| b.sysfs_ino)
-                        .unwrap_or(0);
-                    cleanup_ublk_bindings_after_offline_detach(
-                        bind_dir,
-                        unified_dir,
-                        dev_id,
-                        endpoint,
-                        ino,
-                        None,
-                    );
-                    fence_volume(local_dir, want);
-                    say!("detached {path}");
-                    return true;
+            let mut flush_err: Option<io::Error> = None;
+            if Path::new(&path).exists() {
+                if let Err(err) = flush_device_try(&path, light) {
+                    flush_err = Some(err);
                 }
-                FlushUblkOutcome::Flushed(Ok(())) => None,
-                FlushUblkOutcome::Flushed(Err(err)) => Some(err),
-            };
+            }
             match cubestor::frontend::ublk::rpc_detach_name(endpoint, want) {
                 Ok(items) => {
                     for item in items {
@@ -10522,12 +10416,7 @@ fn detach_ublk_by_name(
                     }
                     return true;
                 }
-                Err(err) => {
-                    if !ublk_dev_became_orphan(dev_id) {
-                        die_errno(libc::EIO, format!("detach {want}: {err}"));
-                    }
-                    // Daemon died right after flush; fall through to binding sweep.
-                }
+                Err(err) => die_errno(libc::EIO, format!("detach {want}: {err}")),
             }
         }
     }
@@ -11590,36 +11479,6 @@ fn export_attached_elsewhere(want_socket: &str, want_name: &str) -> bool {
     export_attached_on_other_nbd("", want_socket, want_name)
 }
 
-fn nbd_daemon_is_dead(
-    unified_binding: Option<&(u32, u32, cubestor::bindings::DeviceBinding)>,
-    nbd_name: &str,
-    drain_outcome: DrainOutcome,
-) -> bool {
-    if let Some((_, _, b)) = unified_binding {
-        if b.pid > 0 && !cubestor::frontend::nbd::daemon_pid_alive(b.pid) {
-            return true;
-        }
-    }
-    if let Some(info) = device_client_info(nbd_name) {
-        if info.pid > 0 && !cubestor::frontend::nbd::daemon_pid_alive(info.pid) {
-            return true;
-        }
-    }
-    drain_outcome == DrainOutcome::DaemonUnavailable
-}
-
-fn is_dead_nbd_flush_errno(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EIO)
-            | Some(libc::ENOTCONN)
-            | Some(libc::ESHUTDOWN)
-            | Some(libc::EPIPE)
-            | Some(libc::ECONNRESET)
-            | Some(libc::ENXIO)
-    )
-}
-
 fn detach_path(path: &str, hints: &DetachHints<'_>) {
     let nbd = device_base(path);
     let fence = DetachFence::open(path, hints);
@@ -11671,29 +11530,14 @@ fn detach_path(path: &str, hints: &DetachHints<'_>) {
                 resolve_attach_control(None, &drain_endpoint)
             }
         });
-    let other_nbd_attached = export_attached_on_other_nbd(nbd, &drain_endpoint, drain_export);
-    let drain_outcome = if other_nbd_attached {
-        DrainOutcome::Skipped
-    } else {
-        try_drain_export_best_effort(drain_control.as_deref(), drain_export, None)
-    };
-    let daemon_dead = nbd_daemon_is_dead(unified_binding.as_ref(), nbd, drain_outcome);
+    if !export_attached_on_other_nbd(nbd, &drain_endpoint, drain_export) {
+        try_drain_export_best_effort(drain_control.as_deref(), drain_export, None);
+    }
 
     let mut flush_err: Option<io::Error> = None;
-    if !daemon_dead && nbd_size_sectors(nbd) > 0 {
+    if nbd_size_sectors(nbd) > 0 {
         if let Err(e) = flush_device_try(path, hints.light) {
-            // If `cubestord` died mid-flush, the disconnect below still cleans
-            // up the device completely; do not fail detach with a spurious EIO.
-            let mid_flush_outcome = if other_nbd_attached {
-                try_probe_daemon_alive(drain_control.as_deref())
-            } else {
-                try_drain_export_best_effort(drain_control.as_deref(), drain_export, None)
-            };
-            let died_mid_flush = is_dead_nbd_flush_errno(&e)
-                && nbd_daemon_is_dead(unified_binding.as_ref(), nbd, mid_flush_outcome);
-            if !died_mid_flush {
-                flush_err = Some(e);
-            }
+            flush_err = Some(e);
         }
     }
 
@@ -11727,7 +11571,10 @@ fn detach_path(path: &str, hints: &DetachHints<'_>) {
         die_io(format!("detach {path}"), e);
     }
     if let Some(e) = flush_err {
-        die_io(format!("detach {path}"), e);
+        die_io(
+            format!("detached {path}, but writeback failed (pending writes may have been lost)"),
+            e,
+        );
     }
     say!("detached {path}");
 }
@@ -12971,8 +12818,15 @@ fn try_fetch_control_with_timeout(
     cmd: &str,
     timeout: Duration,
 ) -> Result<String, CliFailure> {
-    let mut sock = try_connect_endpoint(unix).map_err(|(c, e, m)| (Some(c), e, m))?;
-    sock.set_io_timeout(timeout);
+    let deadline = Instant::now() + timeout;
+    let mut sock = try_connect_endpoint_with_deadline(unix, Some(deadline))
+        .map_err(|(c, e, m)| (Some(c), e, m))?;
+
+    let write_rem = deadline.saturating_duration_since(Instant::now());
+    if write_rem.is_zero() {
+        return Err((None, libc::ETIMEDOUT, format!("write {unix}: timed out")));
+    }
+    sock.set_io_timeout(write_rem.max(Duration::from_millis(1)));
     let write_err = sock.write_all(cmd.as_bytes()).err();
     if let Some(ref e) = write_err {
         if !matches!(
@@ -12983,8 +12837,36 @@ fn try_fetch_control_with_timeout(
             return Err((None, errno, msg));
         }
     }
-    let mut text = String::new();
-    if let Err(e) = sock.read_to_string(&mut text) {
+
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut read_err: Option<io::Error> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            read_err = Some(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+            break;
+        }
+        sock.set_io_timeout(remaining.max(Duration::from_millis(1)));
+        match sock.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                read_err = Some(e);
+                break;
+            }
+        }
+    }
+    let text = String::from_utf8(raw).map_err(|_| {
+        (
+            None,
+            libc::EPROTO,
+            format!("read {unix}: non-UTF-8 control response"),
+        )
+    })?;
+
+    if let Some(e) = read_err {
         // If the server sent an explicit `error ...` reply (e.g. `reject_busy`)
         // and closed the socket before the client finished writing, a late TCP
         // RST can surface as ECONNRESET after the error line was buffered.
@@ -15525,6 +15407,17 @@ end
     }
 
     #[test]
+    fn nvme_detach_missing_cntlid_never_sends_export_wide_drain() {
+        let sock = std::env::temp_dir().join(format!("cubestor-no-id-{}.sock", std::process::id()));
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        try_drain_nvme_controller("missing-controller", "disk", sock.to_str());
+        let accepted = listener.accept();
+        fs::remove_file(sock).unwrap();
+        assert_eq!(accepted.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
     fn try_fetch_control_times_out_when_daemon_is_unresponsive() {
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = tcp.local_addr().unwrap();
@@ -15566,36 +15459,84 @@ end
         assert!(started.elapsed() < Duration::from_secs(2));
         let _ = tx_unix.send(());
         unix_server.join().unwrap();
+
+        // Slow trickling peer must still fail at the overall deadline (not extend per-read).
+        let trickle_tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let trickle_addr = trickle_tcp.local_addr().unwrap();
+        let (tx_tr, rx_tr) = std::sync::mpsc::channel::<()>();
+        let trickle_server = std::thread::spawn(move || {
+            let (mut s, _) = trickle_tcp.accept().unwrap();
+            for _ in 0..40 {
+                if rx_tr.try_recv().is_ok() {
+                    break;
+                }
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let started = std::time::Instant::now();
+        let err = try_fetch_control_with_timeout(
+            &trickle_addr.to_string(),
+            "STATS\n",
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert_eq!(err.1, libc::ETIMEDOUT, "expected ETIMEDOUT, got {err:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let _ = tx_tr.send(());
+        trickle_server.join().unwrap();
+
+        // Saturated Unix listen backlog must fail with ETIMEDOUT instead of blocking in connect().
+        let full_sock = dir.join("full.ctl");
+        let raw_listen =
+            unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(raw_listen >= 0);
+        let listen_guard = unsafe { std::os::unix::net::UnixListener::from_raw_fd(raw_listen) };
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = full_sock.as_os_str().as_bytes();
+            let mut sun: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            sun.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (i, &b) in bytes.iter().enumerate() {
+                sun.sun_path[i] = b as libc::c_char;
+            }
+            let len =
+                (std::mem::size_of::<libc::sa_family_t>() + bytes.len() + 1) as libc::socklen_t;
+            assert_eq!(
+                unsafe {
+                    libc::bind(
+                        raw_listen,
+                        &sun as *const libc::sockaddr_un as *const libc::sockaddr,
+                        len,
+                    )
+                },
+                0
+            );
+            assert_eq!(unsafe { libc::listen(raw_listen, 1) }, 0);
+        }
+        // Fill the backlog without accepting so the next connect hits EAGAIN.
+        let mut fillers = Vec::new();
+        for _ in 0..8 {
+            match connect_unix_with_deadline(&full_sock, Instant::now() + Duration::from_millis(20))
+            {
+                Ok(s) => fillers.push(s),
+                Err(_) => break,
+            }
+        }
+        let started = std::time::Instant::now();
+        let err = try_fetch_control_with_timeout(
+            &full_sock.to_string_lossy(),
+            "DRAIN_EXPORT vol\n",
+            Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert_eq!(err.1, libc::ETIMEDOUT, "expected ETIMEDOUT, got {err:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(fillers);
+        drop(listen_guard);
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn parse_nvme_cntlid_accepts_decimal_and_hex() {
-        assert_eq!(parse_nvme_cntlid("1\n"), Some(1));
-        assert_eq!(parse_nvme_cntlid("42"), Some(42));
-        assert_eq!(parse_nvme_cntlid("0x001a\n"), Some(0x1a));
-        assert_eq!(parse_nvme_cntlid("0Xff"), Some(0xff));
-        assert_eq!(parse_nvme_cntlid(""), None);
-        assert_eq!(parse_nvme_cntlid("not-a-number"), None);
-    }
-
-    #[test]
-    fn nbd_dead_daemon_detection_and_flush_errno_classification() {
-        assert!(nbd_daemon_is_dead(
-            None,
-            "nbd999999",
-            DrainOutcome::DaemonUnavailable
-        ));
-        assert!(!nbd_daemon_is_dead(None, "nbd999999", DrainOutcome::Sent));
-        assert!(is_dead_nbd_flush_errno(&io::Error::from_raw_os_error(
-            libc::EIO
-        )));
-        assert!(is_dead_nbd_flush_errno(&io::Error::from_raw_os_error(
-            libc::ENOTCONN
-        )));
-        assert!(!is_dead_nbd_flush_errno(&io::Error::from_raw_os_error(
-            libc::ENOSPC
-        )));
     }
 
     struct RecordingSink {

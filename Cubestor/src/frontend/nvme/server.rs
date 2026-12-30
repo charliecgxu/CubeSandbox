@@ -188,19 +188,6 @@ impl NvmeServer {
         self.bound
     }
 
-    pub fn drain_export(&self, export_name: &str) -> usize {
-        self.drain_export_controller(export_name, None)
-    }
-
-    pub fn drain_export_controller(&self, export_name: &str, target_cntlid: Option<u16>) -> usize {
-        let cntlids = self.target.drain_export(export_name, target_cntlid);
-        if cntlids.is_empty() {
-            return 0;
-        }
-        let _ = super::pool::drain_controllers(&self.pool_shared, &cntlids);
-        cntlids.len()
-    }
-
     pub fn shutdown(mut self) {
         self.shutdown_inner();
     }

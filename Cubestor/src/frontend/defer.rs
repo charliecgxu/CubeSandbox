@@ -20,10 +20,64 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::io_util::lock_unpoison;
+
+/// Default temporary drain lease duration for pre-detach `DRAIN_EXPORT`.
+/// Long enough for kernel writeback flush and disconnect to finish, yet bounded
+/// so a killed CLI or failed disconnect cannot leave a live attachment
+/// permanently bypassing deferral and rate limiting.
+pub const DEFAULT_DRAIN_LEASE: Duration = Duration::from_secs(10);
+
+/// Reversible, time-bounded drain lease stored per attachment (NBD connection,
+/// NVMe controller, or ublk device runtime).
+pub struct DrainLease {
+    until_ns: AtomicU64,
+}
+
+impl Default for DrainLease {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DrainLease {
+    pub const fn new() -> Self {
+        Self {
+            until_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Arm or extend the drain lease for `ttl` from now.
+    pub fn arm(&self, ttl: Duration) {
+        if ttl.is_zero() {
+            return;
+        }
+        let deadline = mono_ns().saturating_add(ttl.as_nanos() as u64).max(1);
+        self.until_ns.fetch_max(deadline, Ordering::SeqCst);
+    }
+
+    /// Returns `true` while the drain lease is active. Fast path when un-armed
+    /// is a single atomic load (`until == 0`) with zero syscall overhead.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        let until = self.until_ns.load(Ordering::SeqCst);
+        if until == 0 {
+            return false;
+        }
+        if mono_ns() < until {
+            true
+        } else {
+            let _ = self
+                .until_ns
+                .compare_exchange(until, 0, Ordering::AcqRel, Ordering::Relaxed);
+            false
+        }
+    }
+}
 
 struct WheelState {
     heap: BinaryHeap<Reverse<(u64, u64)>>,
@@ -267,5 +321,23 @@ mod tests {
         assert!(wheel.expire().is_empty());
         assert_eq!(wheel.wake_now(&[20]), 1);
         assert_eq!(wheel.expire(), vec![20]);
+    }
+
+    #[test]
+    fn drain_lease_expires_automatically_and_extends_monotonically() {
+        let lease = DrainLease::new();
+        assert!(!lease.is_active());
+
+        // Arming with a longer TTL followed by a shorter TTL never shortens the lease.
+        lease.arm(Duration::from_millis(120));
+        lease.arm(Duration::from_millis(10));
+        assert!(lease.is_active());
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(lease.is_active());
+
+        // After the longer TTL elapses, the lease clears itself automatically.
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(!lease.is_active());
+        assert_eq!(lease.until_ns.load(Ordering::Acquire), 0);
     }
 }

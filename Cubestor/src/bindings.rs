@@ -84,7 +84,8 @@ impl DeviceBinding {
                 "frontend" => frontend = Some(v.trim().to_string()),
                 "dev" => dev = Some(v.trim().to_string()),
                 "sysfs_ino" => sysfs_ino = v.trim().parse::<u64>().ok(),
-                "export" => export = Some(v.trim().to_string()),
+                // Whitespace is part of the export identity used by DRAIN_EXPORT.
+                "export" => export = Some(v.to_string()),
                 "instance" => instance = Some(v.trim().to_string()),
                 "control" => control = v.trim().to_string(),
                 "pid" => {
@@ -454,7 +455,7 @@ mod tests {
             frontend: "ublk".to_string(),
             dev: "ublkb3".to_string(),
             sysfs_ino: 9876543,
-            export: "vol-a".to_string(),
+            export: " vol 7 ".to_string(),
             instance: "127.0.0.1:10810".to_string(),
             control: "/run/cubestord.ctl".to_string(),
             pid: 4242,

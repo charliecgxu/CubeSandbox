@@ -463,7 +463,7 @@ pub(super) fn drain_controllers(shared: &PoolShared, cntlids: &[u16]) -> usize {
 
 fn dispatch(shared: &PoolShared, conn: &Arc<Conn>, from_timer: bool) {
     let is_io = conn.queue.qid != 0;
-    let draining = is_io && conn.queue.controller.draining.load(Ordering::Acquire);
+    let draining = is_io && conn.queue.controller.drain.is_active();
     let _guard = if draining {
         (None, Some(ForceChargeGuard::enter()))
     } else {
@@ -474,7 +474,7 @@ fn dispatch(shared: &PoolShared, conn: &Arc<Conn>, from_timer: bool) {
             IoFlow::Stale => return,
             IoFlow::Parked(wait) => {
                 shared.wheel.schedule(conn.token, wait);
-                if is_io && conn.queue.controller.draining.load(Ordering::SeqCst) {
+                if is_io && conn.queue.controller.drain.is_active() {
                     shared.wheel.wake_now(&[conn.token]);
                 }
                 return;
@@ -507,7 +507,7 @@ fn dispatch(shared: &PoolShared, conn: &Arc<Conn>, from_timer: bool) {
             }
             IoFlow::Parked(wait) => {
                 shared.wheel.schedule(conn.token, wait);
-                if is_io && conn.queue.controller.draining.load(Ordering::SeqCst) {
+                if is_io && conn.queue.controller.drain.is_active() {
                     shared.wheel.wake_now(&[conn.token]);
                 }
                 parked = true;
@@ -1309,17 +1309,27 @@ mod tests {
         let c2 = Arc::clone(&q2.controller);
         assert_ne!(c1.cntlid, c2.cntlid);
 
-        let drained = target.drain_export("disk-ro", Some(c1.cntlid));
+        let drained =
+            target.drain_export_for("disk-ro", Some(c1.cntlid), Duration::from_millis(60));
         assert_eq!(drained, vec![c1.cntlid]);
-        assert!(c1.draining.load(Ordering::Acquire));
+        assert!(c1.drain.is_active());
         assert!(
-            !c2.draining.load(Ordering::Acquire),
+            !c2.drain.is_active(),
             "sibling readonly controller must remain unaffected when draining a single cntlid"
+        );
+
+        // If detach is interrupted, the temporary drain lease expires and normal
+        // deferral/rate-limiting resumes automatically.
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            !c1.drain.is_active(),
+            "drain lease must expire automatically when detach does not complete"
         );
 
         let drained_all = target.drain_export("disk-ro", None);
         assert_eq!(drained_all.len(), 2);
-        assert!(c2.draining.load(Ordering::Acquire));
+        assert!(c1.drain.is_active());
+        assert!(c2.drain.is_active());
 
         drop(q1);
         drop(q2);

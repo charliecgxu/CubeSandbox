@@ -711,6 +711,10 @@ fn ublk_deferred_ratelimit_and_detach_drain() {
         }
     }
 
+    let drain = crate::core::Frontend::drain_hook(&server).unwrap();
+    assert_eq!(drain("throttled", Some(7)), 0);
+    assert_eq!(drain("throttled", None), 1);
+    drop(drain);
     let detached = rpc_detach_dev(&listen_str, dev_id).unwrap();
     assert_eq!(detached.len(), 1);
     cleanup.active = false;

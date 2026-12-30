@@ -601,10 +601,55 @@ fn handle_set_local_flags(rest: &str, backend: Option<&dyn Backend>) -> String {
     }
 }
 
-fn handle_drain_export(rest: &str, drain_hook: Option<&DrainHook>) -> String {
-    let mut parts = rest.split_whitespace();
+/// Keep simple names compatible. A distinct verb for whitespace makes old
+/// daemons reject the request instead of draining a different export.
+pub fn drain_export_command(export: &str, target_id: Option<u16>) -> String {
+    use std::fmt::Write as _;
+
+    let mut cmd = if export.contains(char::is_whitespace) {
+        let mut cmd = String::from("DRAIN_EXPORT_HEX ");
+        for byte in export.bytes() {
+            write!(cmd, "{byte:02x}").unwrap();
+        }
+        cmd
+    } else {
+        format!("DRAIN_EXPORT {export}")
+    };
+    if let Some(id) = target_id {
+        write!(cmd, " {id}").unwrap();
+    }
+    cmd.push('\n');
+    cmd
+}
+
+fn decode_export_hex(hex: &str) -> Option<String> {
+    let (pairs, tail) = hex.as_bytes().as_chunks::<2>();
+    if !tail.is_empty() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        let byte = (hi as char).to_digit(16)? * 16 + (lo as char).to_digit(16)?;
+        bytes.push(byte as u8);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn handle_drain_export(line: &str, drain_hook: Option<&DrainHook>) -> String {
+    let mut parts = line.split_whitespace();
+    let encoded = parts.next() == Some("DRAIN_EXPORT_HEX");
     let Some(export_name) = parts.next() else {
         return "error DRAIN_EXPORT requires export name\n".to_string();
+    };
+    let decoded;
+    let export_name = if encoded {
+        let Some(name) = decode_export_hex(export_name) else {
+            return "error invalid DRAIN_EXPORT hex name\n".to_string();
+        };
+        decoded = name;
+        decoded.as_str()
+    } else {
+        export_name
     };
     let target_id = match parts.next() {
         None => None,
@@ -694,16 +739,19 @@ fn serve(
         } else {
             "error SET_LOCAL_FLAGS requires export name and flags\n".to_string()
         }
-    } else if line == "DRAIN_EXPORT" || line.starts_with("DRAIN_EXPORT ") {
+    } else if matches!(
+        line.split_whitespace().next(),
+        Some("DRAIN_EXPORT" | "DRAIN_EXPORT_HEX")
+    ) {
         if !allow_mutate {
             format!(
                 "error errno={} DRAIN_EXPORT requires a Unix control socket\n",
                 libc::EACCES
             )
-        } else if let Some(rest) = line.strip_prefix("DRAIN_EXPORT ") {
-            handle_drain_export(rest, drain_hook)
+        } else if !buf[..n].ends_with(b"\n") || std::str::from_utf8(&buf[..n]).is_err() {
+            "error invalid or incomplete DRAIN_EXPORT command\n".to_string()
         } else {
-            "error DRAIN_EXPORT requires export name\n".to_string()
+            handle_drain_export(line, drain_hook)
         }
     } else {
         "error unknown command\n".to_string()
@@ -1429,9 +1477,27 @@ mod tests {
         s_id.read_to_string(&mut resp_id).unwrap();
         assert_eq!(resp_id, "ok\ndrained 1\nend\n");
 
+        for (name, id) in [("disk 7", None), (" a\tb\nc ", Some(7))] {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            let cmd = drain_export_command(name, id);
+            assert_eq!(cmd.lines().count(), 1);
+            s.write_all(cmd.as_bytes()).unwrap();
+            let mut reply = String::new();
+            s.read_to_string(&mut reply).unwrap();
+            assert!(reply.starts_with("ok\n"), "{reply}");
+        }
+        for bad in ["1", "gg", "ff"] {
+            let cmd = format!("DRAIN_EXPORT_HEX {bad}");
+            assert!(handle_drain_export(&cmd, Some(&hook)).starts_with("error "));
+        }
         assert_eq!(
             seen.lock().unwrap().as_slice(),
-            &[("vol-a".to_string(), None), ("vol-a".to_string(), Some(7))]
+            &[
+                ("vol-a".to_string(), None),
+                ("vol-a".to_string(), Some(7)),
+                ("disk 7".to_string(), None),
+                (" a\tb\nc ".to_string(), Some(7)),
+            ]
         );
 
         // Missing, invalid controller id, or extra args return error.

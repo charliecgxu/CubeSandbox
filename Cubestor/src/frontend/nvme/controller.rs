@@ -20,8 +20,10 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use crate::core::{Backend, Session};
+use crate::frontend::defer::{DrainLease, DEFAULT_DRAIN_LEASE};
 use crate::observe;
 
 pub const DISCOVERY_NQN: &str = "nqn.2014-08.org.nvmexpress.discovery";
@@ -56,10 +58,10 @@ pub struct Controller {
     pub writable: bool,
     pub max_transfer: usize,
     pub alive: AtomicBool,
-    /// Set by `DRAIN_EXPORT` right before kernel `delete_controller` so I/O
-    /// queues fail fast instead of parking deferred requests while keeping the
-    /// admin queue alive for `CC.SHN`.
-    pub draining: AtomicBool,
+    /// Armed by `DRAIN_EXPORT` with a bounded lease before kernel
+    /// `delete_controller` so I/O queues fail fast while keeping admin queue 0
+    /// alive for `CC.SHN`, and automatically expiring if detach is aborted.
+    pub drain: DrainLease,
     regs: Mutex<Regs>,
     allowed_io_queues: AtomicU16,
     max_io_queues: u16,
@@ -114,13 +116,21 @@ impl Target {
         self.max_transfer
     }
 
-    /// Mark matching non-discovery controllers serving `export_name` as draining
-    /// so their I/O queues fail fast instead of parking deferred requests while
-    /// keeping their admin queues alive for kernel `delete_controller` shutdown.
+    /// Arm a bounded drain lease on matching non-discovery controllers serving
+    /// `export_name` so their I/O queues fail fast instead of parking deferred
+    /// requests while keeping their admin queues alive for `CC.SHN`.
     /// When `target_cntlid` is `Some(id)`, only that specific controller is
-    /// drained so sibling `--readonly` controllers for the same export remain
-    /// unaffected.
+    /// drained so sibling `--readonly` controllers remain unaffected.
     pub fn drain_export(&self, export_name: &str, target_cntlid: Option<u16>) -> Vec<u16> {
+        self.drain_export_for(export_name, target_cntlid, DEFAULT_DRAIN_LEASE)
+    }
+
+    pub fn drain_export_for(
+        &self,
+        export_name: &str,
+        target_cntlid: Option<u16>,
+        ttl: Duration,
+    ) -> Vec<u16> {
         let map = lock(&self.controllers);
         let mut cntlids = Vec::new();
         for (&cntlid, ctrl) in map.iter() {
@@ -128,7 +138,7 @@ impl Target {
                 && ctrl.export == export_name
                 && target_cntlid.is_none_or(|want| want == cntlid)
             {
-                ctrl.draining.store(true, Ordering::SeqCst);
+                ctrl.drain.arm(ttl);
                 cntlids.push(cntlid);
             }
         }
@@ -264,7 +274,7 @@ impl Target {
             writable,
             max_transfer: self.max_transfer,
             alive: AtomicBool::new(true),
-            draining: AtomicBool::new(false),
+            drain: DrainLease::new(),
             regs: Mutex::new(Regs {
                 cc: 0,
                 csts: 0,

@@ -71,7 +71,7 @@ impl LocalSpaceReserveSettings {
         reserve
     }
 
-    pub fn resolve_with_warning(
+    fn resolve_with_warning(
         self,
         total_bytes: u64,
         reclaim_low_bytes: Option<u64>,
@@ -79,16 +79,12 @@ impl LocalSpaceReserveSettings {
         match self.reserve_bytes {
             Some(0) => (0, None),
             Some(explicit) => {
-                if total_bytes > 0 {
-                    let margin = (total_bytes / 10).max(1);
-                    let max_disk = total_bytes.saturating_sub(margin);
-                    if explicit > max_disk {
-                        let effective = Self::default_reserve_bytes(total_bytes, reclaim_low_bytes);
-                        let warn = format!(
-                            "local-space-reserve auto-adjusted: configured={explicit} exceeds reachable filesystem limit {max_disk} (total={total_bytes}), using effective={effective}"
-                        );
-                        return (effective, Some(warn));
-                    }
+                if total_bytes > 0 && explicit >= total_bytes {
+                    let effective = Self::default_reserve_bytes(total_bytes, reclaim_low_bytes);
+                    let warn = format!(
+                        "local-space-reserve auto-adjusted: configured={explicit} >= filesystem total={total_bytes}, using effective={effective}"
+                    );
+                    return (effective, Some(warn));
                 }
                 if let Some(low) = reclaim_low_bytes {
                     if explicit >= low {
@@ -181,12 +177,16 @@ struct GuardCore {
     shutting_down: AtomicBool,
     written_since_probe: AtomicU64,
     probe: ProbeFn,
+    /// Serializes `(self.probe)()` + state commit so concurrent background and
+    /// burst probes can never overwrite a newer sample with an older one.
+    probe_lock: Mutex<()>,
     state: Mutex<GuardState>,
     wake: Condvar,
 }
 
 impl GuardCore {
     fn probe_once(&self) {
+        let _probe_guard = self.probe_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.written_since_probe.store(0, Ordering::Relaxed);
         let sampled = (self.probe)();
         let now = Instant::now();
@@ -251,7 +251,7 @@ impl GuardCore {
 
     fn run_probe_loop(self: Arc<Self>) {
         loop {
-            let sleep_for = {
+            {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if st.stop {
@@ -259,7 +259,7 @@ impl GuardCore {
                     }
                     let now = Instant::now();
                     if now >= st.next_probe_at {
-                        break Duration::ZERO;
+                        break;
                     }
                     let wait = st.next_probe_at - now;
                     let (guard, _) = self
@@ -268,8 +268,15 @@ impl GuardCore {
                         .unwrap_or_else(|e| e.into_inner());
                     st = guard;
                 }
-            };
-            if sleep_for.is_zero() {
+            }
+            self.probe_once();
+        }
+    }
+
+    fn note_local_alloc(&self, bytes: u64) {
+        if bytes > 0 && self.burst_threshold > 0 && !self.is_low.load(Ordering::Acquire) {
+            let prev = self.written_since_probe.fetch_add(bytes, Ordering::Relaxed);
+            if prev < self.burst_threshold && prev.saturating_add(bytes) >= self.burst_threshold {
                 self.probe_once();
             }
         }
@@ -277,13 +284,7 @@ impl GuardCore {
 
     fn check_write(&self, bytes: u64) -> Result<()> {
         if !self.is_low.load(Ordering::Acquire) {
-            if bytes > 0 && self.burst_threshold > 0 {
-                let prev = self.written_since_probe.fetch_add(bytes, Ordering::Relaxed);
-                if prev < self.burst_threshold && prev.saturating_add(bytes) >= self.burst_threshold
-                {
-                    self.probe_once();
-                }
-            }
+            self.note_local_alloc(bytes);
             if !self.is_low.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -406,6 +407,7 @@ impl LocalSpaceGuard {
             shutting_down: AtomicBool::new(false),
             written_since_probe: AtomicU64::new(0),
             probe,
+            probe_lock: Mutex::new(()),
             state: Mutex::new(GuardState {
                 low_since: None,
                 last_avail: None,
@@ -430,11 +432,6 @@ impl LocalSpaceGuard {
     }
 
     #[inline]
-    pub fn reserve_bytes(&self) -> u64 {
-        self.core.reserve_bytes
-    }
-
-    #[inline]
     pub fn is_low(&self) -> bool {
         self.core.is_low.load(Ordering::Acquire)
     }
@@ -442,6 +439,14 @@ impl LocalSpaceGuard {
     #[inline]
     pub fn check_write(&self, bytes: u64) -> Result<()> {
         self.core.check_write(bytes)
+    }
+
+    /// Account for non-guest local allocations (such as overlay shared-cache
+    /// fills) toward the burst probe threshold so sustained read-miss fills
+    /// also trigger early space checks.
+    #[inline]
+    pub fn note_local_alloc(&self, bytes: u64) {
+        self.core.note_local_alloc(bytes);
     }
 
     pub fn begin_shutdown(&self) {
@@ -526,11 +531,26 @@ mod tests {
         assert_eq!(eff, 50 * MIB);
         assert!(warn.is_some());
 
-        // Explicit reserve exceeding reachable disk capacity warns and falls back to default.
+        // Valid high explicit reserve (< total_bytes, e.g. reserving 95 GiB for
+        // co-located workloads on a 100 GiB disk) is preserved without warning.
+        let high_explicit = LocalSpaceReserveSettings {
+            reserve_bytes: Some(95 * GIB),
+            retry_timeout_secs: 0,
+        };
+        assert_eq!(
+            high_explicit.resolve_with_warning(100 * GIB, None),
+            (95 * GIB, None)
+        );
+
+        // Explicit reserve >= filesystem total is impossible and falls back to default.
         let huge = LocalSpaceReserveSettings {
             reserve_bytes: Some(100 * GIB),
             retry_timeout_secs: 0,
         };
+        let (eff, warn) = huge.resolve_with_warning(100 * GIB, None);
+        assert_eq!(eff, 100 * MIB);
+        assert!(warn.is_some());
+
         let (eff, warn) = huge.resolve_with_warning(64 * GIB, None);
         assert_eq!(eff, 100 * MIB);
         assert!(warn.is_some());
@@ -692,6 +712,80 @@ mod tests {
             assert!(err.is_throttle());
             assert!(guard.is_low());
         }
+        guard.stop();
+    }
+
+    #[test]
+    fn cache_fill_allocations_trigger_burst_probe_and_pause_fills() {
+        let avail = Arc::new(AtomicU64::new(500 * MIB));
+        let avail_c = Arc::clone(&avail);
+        let guard = LocalSpaceGuard::start_with_probe(
+            "test-cache-fill-burst".into(),
+            4 * MIB,
+            None,
+            Duration::from_secs(60),
+            Duration::from_millis(50),
+            Arc::new(move || Ok(avail_c.load(Ordering::Relaxed))),
+        );
+        assert!(!guard.is_low());
+
+        avail.store(2 * MIB, Ordering::Relaxed);
+        guard.note_local_alloc(512 * 1024);
+        assert!(!guard.is_low());
+        guard.note_local_alloc(512 * 1024);
+        assert!(guard.is_low());
+        guard.stop();
+    }
+
+    #[test]
+    fn concurrent_probes_are_serialized_and_preserve_latest_state() {
+        let seq = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let seq_c = Arc::clone(&seq);
+        let in_flight_c = Arc::clone(&in_flight);
+        let max_c = Arc::clone(&max_concurrent);
+
+        // Probe 0 (startup): healthy (200 MiB).
+        // Probe 1 (slow): healthy (120 MiB), sleeps 40ms to try to finish after Probe 2.
+        // Probe 2 (fast): low (80 MiB).
+        // Because `probe_lock` serializes sampling + state commit, Probe 2 cannot
+        // run until Probe 1 commits, so the final state is guaranteed to be Probe 2 (low).
+        let guard = LocalSpaceGuard::start_with_probe(
+            "test-probe-order".into(),
+            100 * MIB,
+            None,
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Arc::new(move || {
+                let active = in_flight_c.fetch_add(1, Ordering::SeqCst) + 1;
+                max_c.fetch_max(active, Ordering::SeqCst);
+                let n = seq_c.fetch_add(1, Ordering::SeqCst);
+                let val = match n {
+                    0 => 200 * MIB,
+                    1 => {
+                        thread::sleep(Duration::from_millis(40));
+                        120 * MIB
+                    }
+                    _ => 80 * MIB,
+                };
+                in_flight_c.fetch_sub(1, Ordering::SeqCst);
+                Ok(val)
+            }),
+        );
+        assert!(!guard.is_low());
+
+        let c1 = Arc::clone(&guard.core);
+        let c2 = Arc::clone(&guard.core);
+        let t1 = thread::spawn(move || c1.probe_once());
+        thread::sleep(Duration::from_millis(10));
+        let t2 = thread::spawn(move || c2.probe_once());
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert!(guard.is_low());
+        assert!(guard.core.state.lock().unwrap().low_since.is_some());
         guard.stop();
     }
 }

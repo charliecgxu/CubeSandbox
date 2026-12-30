@@ -70,7 +70,7 @@ priority 越大越晚被级别 2 选中。`temporary` / `snapshot` / `checkpoint
 
 默认 `low` 上限为总容量的 25%（对应 `high` 不超过 50%），使容量小于 4 GiB 的本地卷也能回到 `reclaim-high` 并恢复 `shared-cache` 填充。如果 `local-dir` 受到小于底层文件系统容量的目录配额限制，请显式配置 `reclaim-low` 和 `reclaim-high`。
 
-Helm 和 one-click 默认将两项留空。显式配置优先，升级时保留的旧值也会生效。要恢复按容量计算的默认值，请清空两项。只设置 `reclaim-low` 时，`reclaim-high` 默认为该值的两倍。详见[配置说明](../operations/configuration.md)。
+Helm 和 one-click 默认将两项留空。显式配置优先，升级时保留的旧值也会生效。要恢复按容量计算的默认值，请清空两项。只设置 `reclaim-low` 时，若其两倍达到或超过总容量，`reclaim-high` 改取低水位与总容量的中点。例如，100 GiB 的文件系统配置低水位 60 GiB 时，高水位为 80 GiB。详见[配置说明](../operations/configuration.md)。
 
 ## 升级带 `FALLBACK` 标记的旧卷
 

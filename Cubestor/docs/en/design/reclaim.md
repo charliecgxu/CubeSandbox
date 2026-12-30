@@ -70,7 +70,7 @@ Level 2 starts evicting eligible local copies when free space drops below `recla
 
 Capping the default `low` at 25% keeps `high` at or below 50% of filesystem capacity so small local volumes (under 4 GiB) can still reach `reclaim-high` and resume `shared-cache` fills. If `local-dir` is constrained by a directory quota smaller than the underlying filesystem, set explicit `reclaim-low` and `reclaim-high` values.
 
-Helm and one-click leave both settings empty by default. Explicit values take precedence, including those retained on upgrade. To use the capacity-based defaults, clear both overrides. If only `reclaim-low` is set, `reclaim-high` defaults to twice that value. See [configuration](../operations/configuration.md).
+Helm and one-click leave both settings empty by default. Explicit values take precedence, including those retained on upgrade. To use the capacity-based defaults, clear both overrides. If only `reclaim-low` is set and doubling it would reach or exceed capacity, `reclaim-high` defaults to the midpoint between low and capacity. For example, a low watermark of 60 GiB on a 100 GiB filesystem gives a high watermark of 80 GiB. See [configuration](../operations/configuration.md).
 
 ## Upgrading volumes with `FALLBACK`
 

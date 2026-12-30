@@ -3967,6 +3967,13 @@ impl CubestorState {
         settings: crate::backend::space_guard::LocalSpaceReserveSettings,
         reclaim_low_bytes: Option<u64>,
     ) -> Result<()> {
+        if settings.reserve_bytes == Some(0) {
+            observe::info(format_args!(
+                "local space guard disabled dir={}",
+                self.local_dir
+            ));
+            return Ok(());
+        }
         let total = crate::backend::space_guard::fd_total_bytes(self.local_dirfd.as_raw_fd())
             .map_err(|e| Error::from_io("fstatvfs local-dir", e))?;
         let reserve = settings.resolve(total, reclaim_low_bytes);
@@ -4003,6 +4010,13 @@ impl CubestorState {
             guard.check_write(bytes)?;
         }
         Ok(())
+    }
+
+    #[inline]
+    pub fn note_local_alloc(&self, bytes: u64) {
+        if let Some(guard) = self.local_space_guard.get() {
+            guard.note_local_alloc(bytes);
+        }
     }
 
     pub fn begin_shutdown_space_guard(&self) {
@@ -5520,6 +5534,7 @@ impl ExportSession {
             for flag in &mut written[i..i + sub_len] {
                 *flag = true;
             }
+            self.state.note_local_alloc(sub_bytes as u64);
             i += sub_len;
         }
 

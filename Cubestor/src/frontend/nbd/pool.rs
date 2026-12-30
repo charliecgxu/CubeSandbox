@@ -21,13 +21,14 @@ use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use super::protocol::{
     finish_request, read_request_into, FinishStatus, NegotiatedExport, ParsedRequest,
     ReadRequestOutcome, TransmissionState, NBD_CMD_READ, NBD_CMD_WRITE,
 };
 use crate::core::Extent;
-use crate::frontend::defer::TimerWheel;
+use crate::frontend::defer::{DrainLease, TimerWheel, DEFAULT_DRAIN_LEASE};
 use crate::io_util::{lock_unpoison, read_unpoison, write_unpoison, AlignedBuf};
 use crate::observe;
 use crate::ratelimit::{DeferGuard, ForceChargeGuard};
@@ -108,9 +109,10 @@ struct ConnEntry {
     /// Starts at 1 (held by the active epoll registration). Each dispatched worker
     /// adds 1; `initiate_close` drops the registration's 1; reaching 0 frees the slot.
     refs: AtomicUsize,
-    /// Set by `DRAIN_EXPORT` right before kernel NBD disconnect so parked or
-    /// in-flight requests fail fast instead of parking on low space or outage.
-    draining: AtomicBool,
+    /// Armed by `DRAIN_EXPORT` with a bounded lease before kernel NBD
+    /// disconnect so parked or in-flight requests fail fast without leaving a
+    /// surviving connection permanently draining if detach is interrupted.
+    drain: DrainLease,
     /// A request that is waiting for tokens. The socket stays disarmed until it finishes.
     deferred: Mutex<Option<NbdDeferred>>,
 }
@@ -350,7 +352,7 @@ impl WorkerPool {
                 state: TransmissionState::new(neg),
                 closing: AtomicBool::new(false),
                 refs: AtomicUsize::new(1),
-                draining: AtomicBool::new(false),
+                drain: DrainLease::new(),
                 deferred: Mutex::new(None),
             }));
             (id, generation)
@@ -408,6 +410,10 @@ impl WorkerPool {
     }
 
     pub fn drain_export(&self, export_name: &str) -> usize {
+        self.drain_export_for(export_name, DEFAULT_DRAIN_LEASE)
+    }
+
+    pub fn drain_export_for(&self, export_name: &str, ttl: Duration) -> usize {
         let mut tokens = Vec::new();
         let mut count = 0usize;
         {
@@ -415,7 +421,7 @@ impl WorkerPool {
             for slot in &table.slots {
                 if let Some(entry) = slot.entry.as_ref() {
                     if entry.name == export_name {
-                        entry.draining.store(true, Ordering::SeqCst);
+                        entry.drain.arm(ttl);
                         tokens.push(event_token(entry.slot_id, entry.generation));
                         count += 1;
                     }
@@ -551,7 +557,7 @@ fn dispatch_slot(
         Arc::clone(e)
     };
 
-    let _guard = if entry.draining.load(Ordering::Acquire) {
+    let _guard = if entry.drain.is_active() {
         (None, Some(ForceChargeGuard::enter()))
     } else {
         (Some(DeferGuard::enter()), None)
@@ -702,7 +708,7 @@ fn run_request(
             });
             let tok = event_token(entry.slot_id, entry.generation);
             shared.wheel.schedule(tok, wait);
-            if entry.draining.load(Ordering::SeqCst) {
+            if entry.drain.is_active() {
                 shared.wheel.wake_now(&[tok]);
             }
             DeferredOutcome::Parked

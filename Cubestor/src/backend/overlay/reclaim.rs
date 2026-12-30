@@ -116,14 +116,7 @@ pub fn default_low_bytes(filesystem_total_bytes: u64) -> u64 {
     target.min(max_low)
 }
 
-/// Maximum reachable high watermark (90% of filesystem total, strictly below
-/// `filesystem_total_bytes` whenever `filesystem_total_bytes >= 3`).
-fn max_reachable_high_bytes(filesystem_total_bytes: u64) -> u64 {
-    let margin = (filesystem_total_bytes / 10).max(1);
-    filesystem_total_bytes.saturating_sub(margin)
-}
-
-pub fn resolve_watermarks_with_warning(
+fn resolve_watermarks_with_warning(
     filesystem_total_bytes: u64,
     explicit_low: Option<u64>,
     explicit_high: Option<u64>,
@@ -134,109 +127,49 @@ pub fn resolve_watermarks_with_warning(
 
     let def_low = default_low_bytes(filesystem_total_bytes);
     let def_high = def_low.saturating_mul(2);
-    if filesystem_total_bytes < 3 {
-        let warn = (explicit_low.is_some() || explicit_high.is_some()).then(|| {
-            format!(
-                "reclaim watermarks auto-adjusted: using defaults low={def_low} high={def_high} for small filesystem total={filesystem_total_bytes}"
-            )
-        });
-        return Ok((def_low, def_high, warn));
-    }
+    let max_high = filesystem_total_bytes.saturating_sub(1);
 
-    let max_high = max_reachable_high_bytes(filesystem_total_bytes);
-    let mut notes: Vec<String> = Vec::new();
-
-    let clean_low = match explicit_low {
-        Some(0) => {
-            notes.push("reclaim-low=0 is invalid, using default".to_string());
-            None
-        }
-        other => other,
-    };
-    let clean_high = match explicit_high {
-        Some(0) => {
-            notes.push("reclaim-high=0 is invalid, using default".to_string());
-            None
-        }
-        other => other,
-    };
-
-    let (low, high) = match (clean_low, clean_high) {
+    let mut adjusted = explicit_low == Some(0) || explicit_high == Some(0);
+    let (low, high) = match (
+        explicit_low.filter(|&v| v > 0),
+        explicit_high.filter(|&v| v > 0),
+    ) {
         (None, None) => (def_low, def_high),
-        (Some(low), None) => {
-            if low >= max_high {
-                notes.push(format!(
-                    "reclaim-low={low} exceeds reachable filesystem limit {max_high} (total={filesystem_total_bytes}), falling back to defaults"
-                ));
-                (def_low, def_high)
-            } else {
-                let raw_high = low.saturating_mul(2);
-                if raw_high > max_high {
-                    notes.push(format!(
-                        "derived reclaim-high={raw_high} exceeds reachable filesystem limit {max_high} (total={filesystem_total_bytes}), clamping high"
-                    ));
-                    (low, max_high)
-                } else {
-                    (low, raw_high)
-                }
+        (Some(low), _) if low >= max_high => {
+            adjusted = true;
+            (def_low, def_high)
+        }
+        (Some(low), Some(high)) if high > low && high <= max_high => (low, high),
+        (Some(low), high) => {
+            adjusted |= high.is_some();
+            let mut high = low.saturating_mul(2);
+            if high >= filesystem_total_bytes {
+                // A target of total - 1 would require every block to be free.
+                high = low + (filesystem_total_bytes - low) / 2;
+                adjusted = true;
             }
+            (low, high)
+        }
+        (None, Some(high)) if high <= 1 || high > max_high => {
+            adjusted = true;
+            (def_low, def_high)
         }
         (None, Some(high)) => {
-            if high > max_high {
-                notes.push(format!(
-                    "reclaim-high={high} exceeds reachable filesystem limit {max_high} (total={filesystem_total_bytes}), falling back to defaults"
-                ));
-                (def_low, def_high)
-            } else if high <= 1 {
-                notes.push(format!(
-                    "reclaim-high={high} is too small, falling back to defaults"
-                ));
-                (def_low, def_high)
-            } else if def_low >= high {
-                let adj_low = (high / 2).max(1);
-                notes.push(format!(
-                    "default reclaim-low={def_low} >= configured reclaim-high={high}, lowering low to {adj_low}"
-                ));
-                (adj_low, high)
+            let low = if def_low >= high {
+                adjusted = true;
+                (high / 2).max(1)
             } else {
-                (def_low, high)
-            }
-        }
-        (Some(low), Some(high)) => {
-            if low >= max_high {
-                notes.push(format!(
-                    "reclaim-low={low} exceeds reachable filesystem limit {max_high} (total={filesystem_total_bytes}), falling back to defaults"
-                ));
-                (def_low, def_high)
-            } else if high > max_high {
-                let adj_high = low.saturating_mul(2).min(max_high);
-                notes.push(format!(
-                    "reclaim-high={high} exceeds reachable filesystem limit {max_high} (total={filesystem_total_bytes}), adjusting high to {adj_high}"
-                ));
-                (low, adj_high)
-            } else if high <= low {
-                let adj_high = low.saturating_mul(2).min(max_high);
-                notes.push(format!(
-                    "reclaim-high={high} must exceed reclaim-low={low}, adjusting high to {adj_high}"
-                ));
-                (low, adj_high)
-            } else {
-                (low, high)
-            }
+                def_low
+            };
+            (low, high)
         }
     };
 
-    let warning = if notes.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "reclaim watermarks auto-adjusted ({}): effective low={} high={} total={}",
-            notes.join("; "),
-            low,
-            high,
-            filesystem_total_bytes
-        ))
-    };
+    let warning = adjusted.then(|| {
+        format!(
+            "reclaim watermarks auto-adjusted: configured low={explicit_low:?} high={explicit_high:?}, effective low={low} high={high} total={filesystem_total_bytes}"
+        )
+    });
     Ok((low, high, warning))
 }
 
@@ -1901,6 +1834,11 @@ mod tests {
             resolve_watermarks_with_warning(100 * GIB, Some(MIB), Some(3 * MIB)).unwrap(),
             (MIB, 3 * MIB, None)
         );
+        // Valid explicit high watermark up to total - 1 is preserved without warning.
+        assert_eq!(
+            resolve_watermarks_with_warning(100 * GIB, Some(10 * GIB), Some(95 * GIB)).unwrap(),
+            (10 * GIB, 95 * GIB, None)
+        );
     }
 
     #[test]
@@ -1944,11 +1882,12 @@ mod tests {
         assert_eq!((low, high), (20 * GIB, 40 * GIB));
         assert!(warn.is_some());
 
-        // Explicit low whose derived 2*low exceeds 90% of disk clamps high to 90%.
-        let (low, high, warn) =
-            resolve_watermarks_with_warning(100 * GIB, Some(60 * GIB), None).unwrap();
-        assert_eq!((low, high), (60 * GIB, 90 * GIB));
-        assert!(warn.is_some());
+        for high in [None, Some(60 * GIB), Some(100 * GIB)] {
+            let (low, high, warn) =
+                resolve_watermarks_with_warning(100 * GIB, Some(60 * GIB), high).unwrap();
+            assert_eq!((low, high), (60 * GIB, 80 * GIB));
+            assert!(warn.is_some());
+        }
 
         // Zero watermark falls back to default with warning.
         let (low, high, warn) = resolve_watermarks_with_warning(100 * GIB, Some(0), None).unwrap();
@@ -1960,6 +1899,23 @@ mod tests {
             resolve_watermarks_with_warning(100 * GIB, Some(u64::MAX), None).unwrap();
         assert_eq!((low, high), (10 * GIB, 20 * GIB));
         assert!(warn.is_some());
+    }
+
+    #[test]
+    fn derived_high_allows_cache_fill_to_resume_before_disk_is_empty() {
+        let settings = ReclaimSettings {
+            low_bytes: Some(50 * GIB),
+            ..ReclaimSettings::default()
+        }
+        .resolve(100 * GIB)
+        .unwrap();
+        let mut poll = WatermarkPoll::default();
+        assert!(poll.update(&settings, Some(50 * GIB - 4096)));
+        poll.observe_space(&settings, Some(75 * GIB - 4096));
+        assert!(poll.cache_fill_paused.load(Ordering::Relaxed));
+        poll.observe_space(&settings, Some(75 * GIB));
+        assert!(!poll.cache_fill_paused.load(Ordering::Relaxed));
+        assert!(poll.update(&settings, Some(50 * GIB - 4096)));
     }
 
     struct TestDirs {

@@ -363,7 +363,10 @@ impl Frontend for UblkServer {
     fn drain_hook(&self) -> Option<crate::core::DrainHook> {
         let shared = Arc::clone(&self.shared);
         Some(Arc::new(
-            move |export_name: &str, _target_id: Option<u16>| {
+            move |export_name: &str, target_id: Option<u16>| {
+                if target_id.is_some() {
+                    return 0;
+                }
                 let targets: Vec<(Arc<UblkDeviceRuntime>, Vec<usize>, u32)> = {
                     let tbl = lock_unpoison(&shared.table);
                     tbl.devices
@@ -379,7 +382,7 @@ impl Frontend for UblkServer {
                         .collect()
                 };
                 for (runtime, worker_indices, dev_id) in &targets {
-                    runtime.mark_stopping();
+                    runtime.arm_drain(crate::frontend::defer::DEFAULT_DRAIN_LEASE);
                     shared.pool.drain_device(worker_indices, *dev_id);
                 }
                 targets.len()
@@ -1103,6 +1106,24 @@ fn attach_device(
     Ok(binding)
 }
 
+// STOP_DEV can fail after the kernel has already stopped the device. Only
+// resume a confirmed live device; leave an independent CLI drain lease intact.
+fn check_failed_stop(
+    stopping: &AtomicBool,
+    err: io::Error,
+    info: io::Result<UblkCtrlDevInfo>,
+) -> io::Result<()> {
+    match info {
+        Ok(info) if info.state == UBLK_S_DEV_DEAD => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ENODEV) => Ok(()),
+        Ok(info) if info.state == UBLK_S_DEV_LIVE => {
+            stopping.store(false, Ordering::Release);
+            Err(err)
+        }
+        _ => Err(err),
+    }
+}
+
 fn detach_device(shared: &ServerShared, dev_id: u32) -> std::result::Result<UblkBinding, String> {
     let (runtime, worker_indices, binding, major_minor, sysfs_ino) = {
         let mut tbl = lock_unpoison(&shared.table);
@@ -1134,13 +1155,14 @@ fn detach_device(shared: &ServerShared, dev_id: u32) -> std::result::Result<Ublk
                 .sysfs_ino
                 .max(ublk_block_sysfs_ino(dev_id).unwrap_or(0))
         };
+        let mut ctrl = UblkControl::open().map_err(|e| format!("open /dev/ublk-control: {e}"))?;
         runtime.mark_stopping();
         shared.pool.drain_device(&worker_indices, dev_id);
-        let mut ctrl = UblkControl::open().map_err(|e| format!("open /dev/ublk-control: {e}"))?;
         match ctrl.stop_dev(dev_id) {
             Ok(()) => {}
-            Err(err) if matches!(err.raw_os_error(), Some(libc::ENODEV) | Some(libc::EINVAL)) => {}
-            Err(err) => return Err(format!("ublk STOP_DEV dev {dev_id}: {err}")),
+            Err(err) if err.raw_os_error() == Some(libc::ENODEV) => {}
+            Err(err) => check_failed_stop(&runtime.stopping, err, ctrl.get_dev_info(dev_id))
+                .map_err(|e| format!("ublk STOP_DEV dev {dev_id}: {e}"))?,
         }
         if !runtime.wait_queues_drained(DRAIN_TIMEOUT) {
             shared.pool.force_drop_device(&worker_indices, dev_id);
@@ -1824,6 +1846,28 @@ pub fn cleanup_stale_bindings(dir: &Path, listen: Option<&str>) {
 mod tests {
     use super::*;
     use crate::core::Session;
+
+    #[test]
+    fn failed_stop_resumes_only_a_live_device() {
+        for (state, stopped, resume) in [
+            (UBLK_S_DEV_LIVE, false, true),
+            (UBLK_S_DEV_DEAD, true, false),
+            (UBLK_S_DEV_QUIESCED, false, false),
+        ] {
+            let stopping = AtomicBool::new(true);
+            let info = UblkCtrlDevInfo {
+                state,
+                ..Default::default()
+            };
+            let result = check_failed_stop(
+                &stopping,
+                io::Error::from_raw_os_error(libc::EINVAL),
+                Ok(info),
+            );
+            assert_eq!(result.is_ok(), stopped);
+            assert_eq!(stopping.load(Ordering::Acquire), !resume);
+        }
+    }
 
     struct DummyBackend;
 

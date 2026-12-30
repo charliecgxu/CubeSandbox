@@ -39,7 +39,8 @@
 ## 本地存储空间前提
 
 - **本地可用空间是保障性能与稳定性的关键因素**：无论 `overlay` 还是 `local` 后端，数据面写入均落在本地目录（`local-dir` / `dir`），`overlay` 的 `shared-cache` 读缓存也依赖本地空间来降低共享存储访问延迟。部署时应通过容量规划、空间监控以及及时的 `sync` / `reclaim` 保持充足的本地剩余空间。
-- **`local-space-reserve` 提供软保护而非硬配额**：`cubestord` 通过后台 `fstatvfs` 探测（正常 1 秒、低空间 200 毫秒，高速突发写提前探测），在剩余空间低于 `local-space-reserve`（默认 `min(100 MiB, 本地文件系统总容量的 5%)`，开启 `reclaim = 2` 时须小于 `reclaim-low`）时暂停 `shared-cache` 回填并将新写弹回前端定时器重试，以保留基础余量并平滑吸收瞬时空间波动。使用时需注意以下边界：
-  - 仅感知 `fstatvfs` 返回的文件系统可用块（`f_bavail * f_frsize`），无法感知未体现在 `statvfs` 中的目录配额或外部进程的瞬时占用；
-  - 写重试等待受 `local-nospace-retry-timeout` 及宿主机内核块设备 I/O 超时（通常约 30 秒）约束；若空间持续未恢复或在写中途遇到底层真实 `ENOSPC` / `EDQUOT`，写入仍会向上返回错误；
-  - 若显式配置 `local-space-reserve` 超出本地文件系统可达容量，或在 `reclaim = 2` 时 `>= reclaim-low`，`cubestord` 会打印 `warn` 日志并自动修正为安全有效值（`reclaim-low / 2` 或按容量计算的默认值），避免阻塞启动或导致级别 2 回收无法触发。
+- **`local-space-reserve` 提供软保护而非硬配额**：`cubestord` 通过后台 `fstatvfs` 探测（正常 1 秒、低空间 200 毫秒，高速突发写或 `shared-cache` 回填达到阈值时提前探测），在剩余空间低于 `local-space-reserve`（默认 `min(100 MiB, 本地文件系统总容量的 5%)`，开启 `reclaim = 2` 时须小于 `reclaim-low`）时暂停 `shared-cache` 回填并将新写弹回前端定时器重试，以保留基础余量并平滑吸收瞬时空间波动。使用时需注意以下边界：
+  - 仅感知 `fstatvfs` 返回的文件系统可用块（`f_bavail * f_frsize`），无法感知未体现在 `statvfs` 中的目录配额或外部进程的瞬时占用；高速突发写或读缓存回填在两次探测之间仍可能短暂低于该软阈值；
+  - 默认 `local-nospace-retry-timeout = 0` 会持续弹回等待直至空间恢复或设备卸载/停机（受宿主机/客户机内核块设备 I/O 超时约束，通常约 30 秒）。配置正数超时时，按**连续低空间阶段（`low_since`）**计时，在低空间阶段末期到达的写入仅获得该阶段剩余预算；超时未恢复或写中途遇到底层真实 `ENOSPC` / `EDQUOT` 时，写入仍向上报错；
+  - 卸载前的 `DRAIN_EXPORT` 使用全程 3 秒控制面 deadline 与 10 秒临时 drain 租约，避免卸载中途失败导致存活设备永久处于 draining 状态；若 `DRAIN_EXPORT` 因守护进程无响应而超时，卸载会继续执行正常的 flush/disconnect 流程；
+  - 小于本地文件系统总容量的合法显式 `local-space-reserve`（例如在共享磁盘上为其他业务显式保留大部分空间）会被原样保留；仅在值不可达（`>= 总容量`）或在 `reclaim = 2` 时 `>= reclaim-low` 的冲突场景下打印 `warn` 日志并自动修正为安全有效值（`reclaim-low / 2` 或按容量计算的默认值）。
