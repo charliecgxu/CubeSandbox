@@ -409,6 +409,10 @@ Reads image files directly and writes `DEST` without connecting to NBD/NVMe/ublk
 
 On `overlay`, reads follow the local map first, then the shared baseline, and the immutable local parent when follow is enabled and the block is unchanged.
 
+Before copying, `--format cubestor` checks local device mappings and returns `EBUSY` (`VOLUME_MAPPED`) if it finds a writable NBD, NVMe/TCP or ublk device for the volume. Detach all writable devices first. Read-only devices may stay attached. This check does not prevent new attachments; keep writers stopped throughout the export.
+
+The CLI checks `local_flags` before loading each source map and again before writing the destination header. A `WRITE_ERROR` on the local layer, shared layer or a matching FOLLOW parent fails the Cubestor export with `EIO`. File checks cannot detect errors recorded only in daemon memory. The default `raw` format skips these checks for recovery and does not guarantee data integrity.
+
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `NAME DEST` | required | Source volume name and destination file (must not already exist) |
